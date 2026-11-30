@@ -1,145 +1,120 @@
-from unittest.mock import patch
-
 import pytest
+from responses import matchers
 
 from databricks_cdk.resources.unity_catalog.volumes import (
     Volume,
     VolumeCreationError,
-    VolumeInfo,
     VolumeProperties,
     VolumeResponse,
-    VolumeType,
     create_or_update_volume,
-    create_volume,
     delete_volume,
-    update_volume,
 )
 from databricks_cdk.utils import CnfResponse
+from tests.conftest import WORKSPACE_URL
+from tests.factories import VolumeInfoFactory
+
+VOLUMES_URL = f"{WORKSPACE_URL}/api/2.1/unity-catalog/volumes"
 
 
-@patch("databricks_cdk.resources.unity_catalog.volumes.get_workspace_client")
-@patch("databricks_cdk.resources.unity_catalog.volumes.update_volume")
-@patch("databricks_cdk.resources.unity_catalog.volumes.create_volume")
-def test_create_or_update_volume_create(
-    patched_create_volume, patched_update_volume, patched_get_workspace_client, workspace_client
-):
-    patched_get_workspace_client.return_value = workspace_client
-
-    mock_properties = VolumeProperties(
-        workspace_url="https://test.cloud.databricks.com",
-        volume=Volume(catalog_name="catalog", schema_name="schema", name="mock_name", comment="some comment"),
+def volume_properties() -> VolumeProperties:
+    return VolumeProperties(
+        workspace_url=WORKSPACE_URL,
+        volume=Volume(catalog_name="main", schema_name="default", name="my_volume", comment="some comment"),
     )
 
-    create_or_update_volume(properties=mock_properties, physical_resource_id=None)
 
-    patched_create_volume.assert_called_once_with(mock_properties, workspace_client)
-    patched_update_volume.assert_not_called()
-
-
-@patch("databricks_cdk.resources.unity_catalog.volumes.get_workspace_client")
-@patch("databricks_cdk.resources.unity_catalog.volumes.update_volume")
-@patch("databricks_cdk.resources.unity_catalog.volumes.create_volume")
-def test_create_or_update_volume_update(
-    patched_create_volume, patched_update_volume, patched_get_workspace_client, workspace_client
-):
-    patched_get_workspace_client.return_value = workspace_client
-    mock_physical_resource_id = "some_id"
-    existing_volume = [VolumeInfo(volume_id=mock_physical_resource_id, name="mock_name", comment="some comment")]
-
-    workspace_client.volumes.list.return_value = existing_volume
-
-    mock_properties = VolumeProperties(
-        workspace_url="https://test.cloud.databricks.com",
-        volume=Volume(catalog_name="catalog", schema_name="schema", name="mock_name", comment="some comment"),
+def test_create_volume(workspace_auth):
+    created = VolumeInfoFactory.build(volume_id="new-volume-id", full_name="main.default.my_volume")
+    workspace_auth.post(
+        VOLUMES_URL,
+        match=[
+            matchers.json_params_matcher(
+                {
+                    "catalog_name": "main",
+                    "schema_name": "default",
+                    "name": "my_volume",
+                    "volume_type": "MANAGED",
+                    "comment": "some comment",
+                }
+            )
+        ],
+        json=created.as_dict(),
     )
+    # create_volume waits until the new volume can be read
+    workspace_auth.get(f"{VOLUMES_URL}/main.default.my_volume", json=created.as_dict())
 
-    create_or_update_volume(properties=mock_properties, physical_resource_id=mock_physical_resource_id)
+    response = create_or_update_volume(volume_properties(), physical_resource_id=None)
 
-    patched_update_volume.assert_called_once_with(
-        mock_properties, workspace_client, existing_volume[0], mock_physical_resource_id
+    assert response == VolumeResponse(name="my_volume", physical_resource_id="new-volume-id")
+
+
+def test_create_volume_waits_until_volume_is_readable(workspace_auth, patched_sleep):
+    created = VolumeInfoFactory.build(volume_id="new-volume-id", full_name="main.default.my_volume")
+    workspace_auth.post(VOLUMES_URL, json=created.as_dict())
+
+    # the first read happens before Databricks makes the volume visible, the second one finds it
+    workspace_auth.get(
+        f"{VOLUMES_URL}/main.default.my_volume",
+        status=404,
+        json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "Volume does not exist"},
     )
-    patched_create_volume.assert_not_called()
+    workspace_auth.get(f"{VOLUMES_URL}/main.default.my_volume", json=created.as_dict())
+
+    response = create_or_update_volume(volume_properties(), physical_resource_id=None)
+
+    assert response == VolumeResponse(name="my_volume", physical_resource_id="new-volume-id")
+    patched_sleep.assert_called_once()
 
 
-@patch("databricks_cdk.resources.unity_catalog.volumes.get_workspace_client")
-def test_create_or_update_volume_error(patch_get_workspace_client, workspace_client):
-    patch_get_workspace_client.return_value = workspace_client
-
-    mock_properties = VolumeProperties(
-        workspace_url="https://test.cloud.databricks.com",
-        volume=Volume(catalog_name="catalog", schema_name="schema", name="mock_name", comment="some comment"),
-    )
-
-    workspace_client.volumes.list.return_value = []
+def test_create_volume_without_id_in_response(workspace_auth):
+    workspace_auth.post(VOLUMES_URL, json=VolumeInfoFactory.build(volume_id=None).as_dict())
 
     with pytest.raises(VolumeCreationError):
-        create_or_update_volume(properties=mock_properties, physical_resource_id="some_id")
+        create_or_update_volume(volume_properties(), physical_resource_id=None)
 
 
-def test_create_volume(workspace_client):
-    mock_properties = VolumeProperties(
-        workspace_url="https://test.cloud.databricks.com",
-        volume=Volume(catalog_name="catalog", schema_name="schema", name="mock_name", comment="some comment"),
+def test_update_volume(workspace_auth):
+    other = VolumeInfoFactory.build(volume_id="other-volume-id")
+    existing = VolumeInfoFactory.build(volume_id="existing-volume-id", full_name="main.default.my_old_volume")
+    workspace_auth.get(
+        VOLUMES_URL,
+        match=[matchers.query_param_matcher({"catalog_name": "main", "schema_name": "default"})],
+        json={"volumes": [other.as_dict(), existing.as_dict()]},
+    )
+    workspace_auth.patch(
+        f"{VOLUMES_URL}/main.default.my_old_volume",
+        match=[matchers.json_params_matcher({"new_name": "my_volume", "comment": "some comment"})],
+        json=existing.as_dict(),
     )
 
-    workspace_client.volumes.create.return_value = VolumeInfo(volume_id="some_id")
+    response = create_or_update_volume(volume_properties(), physical_resource_id="existing-volume-id")
 
-    response = create_volume(mock_properties, workspace_client)
-
-    assert response == VolumeResponse(name="mock_name", physical_resource_id="some_id")
-    workspace_client.volumes.create.assert_called_once_with(
-        catalog_name="catalog",
-        schema_name="schema",
-        name="mock_name",
-        volume_type=VolumeType.MANAGED,
-        comment="some comment",
-        storage_location=None,
-    )
+    assert response == VolumeResponse(name="my_volume", physical_resource_id="existing-volume-id")
 
 
-def test_create_volume_error(workspace_client):
-    mock_properties = VolumeProperties(
-        workspace_url="https://test.cloud.databricks.com",
-        volume=Volume(catalog_name="catalog", schema_name="schema", name="mock_name", comment="some comment"),
-    )
-
-    workspace_client.volumes.create.return_value = VolumeInfo(volume_id=None)
+def test_update_volume_not_found(workspace_auth):
+    other = VolumeInfoFactory.build(volume_id="other-volume-id")
+    workspace_auth.get(VOLUMES_URL, json={"volumes": [other.as_dict()]})
 
     with pytest.raises(VolumeCreationError):
-        create_volume(mock_properties, workspace_client)
+        create_or_update_volume(volume_properties(), physical_resource_id="existing-volume-id")
 
 
-def test_update_volume(workspace_client):
-    mock_properties = VolumeProperties(
-        workspace_url="https://test.cloud.databricks.com",
-        volume=Volume(catalog_name="catalog", schema_name="schema", name="mock_name", comment="some comment"),
-    )
-    mock_volume_info = VolumeInfo(volume_id="some_id", full_name="catalog.schema.mock_name")
+def test_delete_volume(workspace_auth):
+    workspace_auth.delete(f"{VOLUMES_URL}/main.default.my_volume", json={})
 
-    workspace_client.volumes.update.return_value = mock_volume_info
+    response = delete_volume(volume_properties(), physical_resource_id="existing-volume-id")
 
-    response = update_volume(mock_properties, workspace_client, mock_volume_info, "some_id")
+    assert response == CnfResponse(physical_resource_id="existing-volume-id")
 
-    assert response == VolumeResponse(name="mock_name", physical_resource_id="some_id")
-    workspace_client.volumes.update.assert_called_once_with(
-        name="catalog.schema.mock_name",
-        new_name="mock_name",
-        comment="some comment",
+
+def test_delete_volume_already_removed(workspace_auth):
+    workspace_auth.delete(
+        f"{VOLUMES_URL}/main.default.my_volume",
+        status=404,
+        json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "Volume does not exist"},
     )
 
+    response = delete_volume(volume_properties(), physical_resource_id="existing-volume-id")
 
-@patch("databricks_cdk.resources.unity_catalog.volumes.get_workspace_client")
-def test_delete_volume(patched_get_workspace_client, workspace_client):
-
-    patched_get_workspace_client.return_value = workspace_client
-
-    mock_properties = VolumeProperties(
-        workspace_url="https://test.cloud.databricks.com",
-        volume=Volume(catalog_name="catalog", schema_name="schema", name="mock_name", comment="some comment"),
-    )
-    response = delete_volume(mock_properties, "some_id")
-
-    assert response == CnfResponse(physical_resource_id="some_id")
-    workspace_client.volumes.delete.assert_called_once_with(
-        name="catalog.schema.mock_name",
-    )
+    assert response == CnfResponse(physical_resource_id="existing-volume-id")
