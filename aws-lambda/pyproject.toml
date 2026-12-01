@@ -36,6 +36,9 @@ dev = [
     "pytest>=8.3,<10",
     "pytest-mock>=3.14,<4",
     "pytest-cov>=5.0,<8",
+    "responses>=0.26.3",
+    "moto>=5.2.6",
+    "polyfactory>=3.5.0",
     { include-group = "dev-tools" },
 ]
 dev-tools = [
