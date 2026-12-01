@@ -3,8 +3,6 @@ from requests.exceptions import HTTPError
 from responses import matchers
 
 from databricks_cdk.resources.instance_pools.instance_pools import (
-    InstancePool,
-    InstancePoolProperties,
     InstancePoolResponse,
     create_or_update_instance_pool,
     delete_instance_pool,
@@ -13,29 +11,18 @@ from databricks_cdk.resources.instance_pools.instance_pools import (
 )
 from databricks_cdk.utils import CnfResponse
 from tests.conftest import WORKSPACE_URL
-from tests.factories import GetInstancePoolFactory
+from tests.factories import GetInstancePoolFactory, instance_pool_properties
 
 INSTANCE_POOLS_URL = f"{WORKSPACE_URL}/api/2.0/instance-pools"
-
-
-def instance_pool_properties(instance_pool_name: str = "my-pool") -> InstancePoolProperties:
-    return InstancePoolProperties(
-        workspace_url=WORKSPACE_URL,
-        instance_pool=InstancePool(
-            instance_pool_name=instance_pool_name,
-            node_type_id="i3.xlarge",
-            preloaded_spark_versions=["17.3.x-scala2.13"],
-        ),
-    )
 
 
 def test_get_instance_pools_url():
     assert get_instance_pools_url(WORKSPACE_URL) == INSTANCE_POOLS_URL
 
 
-def test_get_instance_pool_by_id(account_auth):
+def test_get_instance_pool_by_id(databricks_accounts_api):
     existing = GetInstancePoolFactory.build()
-    account_auth.get(
+    databricks_accounts_api.get(
         f"{INSTANCE_POOLS_URL}/get",
         match=[matchers.json_params_matcher({"instance_pool_id": existing.instance_pool_id})],
         json=existing.as_dict(),
@@ -46,8 +33,8 @@ def test_get_instance_pool_by_id(account_auth):
     assert instance_pool == existing.as_dict()
 
 
-def test_create_instance_pool(account_auth):
-    account_auth.post(
+def test_create_instance_pool(databricks_accounts_api):
+    databricks_accounts_api.post(
         f"{INSTANCE_POOLS_URL}/create",
         match=[
             matchers.json_params_matcher(
@@ -67,14 +54,14 @@ def test_create_instance_pool(account_auth):
     assert response == InstancePoolResponse(instance_pool_id="new-pool-id", physical_resource_id="new-pool-id")
 
 
-def test_update_instance_pool(account_auth):
+def test_update_instance_pool(databricks_accounts_api):
     existing = GetInstancePoolFactory.build(instance_pool_name="my-old-pool")
-    account_auth.get(
+    databricks_accounts_api.get(
         f"{INSTANCE_POOLS_URL}/get",
         match=[matchers.json_params_matcher({"instance_pool_id": existing.instance_pool_id})],
         json=existing.as_dict(),
     )
-    account_auth.post(
+    databricks_accounts_api.post(
         f"{INSTANCE_POOLS_URL}/edit",
         match=[
             matchers.json_params_matcher(
@@ -100,14 +87,14 @@ def test_update_instance_pool(account_auth):
     )
 
 
-def test_delete_instance_pool(account_auth):
+def test_delete_instance_pool(databricks_accounts_api):
     existing = GetInstancePoolFactory.build()
-    account_auth.get(
+    databricks_accounts_api.get(
         f"{INSTANCE_POOLS_URL}/get",
         match=[matchers.json_params_matcher({"instance_pool_id": existing.instance_pool_id})],
         json=existing.as_dict(),
     )
-    account_auth.post(
+    databricks_accounts_api.post(
         f"{INSTANCE_POOLS_URL}/delete",
         match=[matchers.json_params_matcher({"instance_pool_id": existing.instance_pool_id})],
         json={},
@@ -124,8 +111,8 @@ def test_delete_instance_pool(account_auth):
     raises=HTTPError,
     strict=True,
 )
-def test_delete_instance_pool_already_removed(account_auth):
-    account_auth.get(
+def test_delete_instance_pool_already_removed(databricks_accounts_api):
+    databricks_accounts_api.get(
         f"{INSTANCE_POOLS_URL}/get",
         status=400,
         json={"error_code": "INVALID_PARAMETER_VALUE", "message": "Instance pool does not exist"},
