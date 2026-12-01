@@ -20,7 +20,7 @@ from databricks_cdk.utils import (
 )
 
 WORKSPACE_URL = "https://dbc-test.cloud.databricks.com"
-ACCOUNT_ID = "some-account-id"
+ACCOUNT_ID = "00000000-0000-0000-0000-000000000001"
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -94,7 +94,7 @@ def databricks_api(ssm_params) -> Generator[responses.RequestsMock, None, None]:
 
 
 @pytest.fixture
-def account_auth(databricks_api: responses.RequestsMock) -> responses.RequestsMock:
+def databricks_accounts_api(databricks_api: responses.RequestsMock) -> responses.RequestsMock:
     oidc = f"{ACCOUNTS_BASE_URL}/oidc/accounts/{ACCOUNT_ID}"
 
     databricks_api.get(
@@ -116,7 +116,7 @@ def account_auth(databricks_api: responses.RequestsMock) -> responses.RequestsMo
 
 
 @pytest.fixture
-def workspace_auth(databricks_api: responses.RequestsMock) -> responses.RequestsMock:
+def databricks_workspace_api(databricks_api: responses.RequestsMock) -> responses.RequestsMock:
     oidc = f"{WORKSPACE_URL}/oidc"
 
     databricks_api.get(
