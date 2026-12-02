@@ -1,63 +1,53 @@
-from unittest.mock import patch
+from responses import matchers
 
 from databricks_cdk.resources.permissions.job_permissions import (
-    JobPermissionsProperties,
     create_or_update_job_permissions,
     delete_job_permissions,
-    get_job_permissions_url,
 )
-from databricks_cdk.resources.permissions.models import User, UserPermission
 from databricks_cdk.utils import CnfResponse
+from tests.conftest import WORKSPACE_URL
+from tests.factories import job_permissions_properties
+
+JOB_PERMISSIONS_URL = f"{WORKSPACE_URL}/api/2.0/permissions/jobs/123456789"
 
 
-def test_get_job_permissions_url():
-    workspace_url = "https://test.cloud.databricks.com"
-    job_id = "ae5850e0-8046-44e6-aa1e-6ec3e84f2f8f"
-
-    assert (
-        get_job_permissions_url(workspace_url, job_id)
-        == "https://test.cloud.databricks.com/api/2.0/permissions/jobs/ae5850e0-8046-44e6-aa1e-6ec3e84f2f8f"
+def test_create_job_permissions(databricks_accounts_api):
+    databricks_accounts_api.put(
+        JOB_PERMISSIONS_URL,
+        match=[
+            matchers.json_params_matcher(
+                {
+                    "access_control_list": [
+                        {"user_name": "someone@example.com", "permission_level": "CAN_MANAGE_RUN"},
+                        # the owner is always added
+                        {"service_principal_name": "deploy-service-principal", "permission_level": "IS_OWNER"},
+                    ]
+                }
+            )
+        ],
+        json={},
     )
 
+    response = create_or_update_job_permissions(job_permissions_properties())
 
-@patch("databricks_cdk.resources.permissions.job_permissions.put_request")
-def test_create_job_permissions(patched_get_put_request):
-    job_permissions = JobPermissionsProperties(
-        workspace_url="https://dbc-test.cloud.databricks.com",
-        job_id="ae5850e0-8046-44e6-aa1e-6ec3e84f2f8f",
-        access_control_list=[UserPermission(permission_level="CAN_MANAGE", user_name="test")],
-        owner=User(user_name="owner"),
+    assert response == CnfResponse(physical_resource_id="123456789/permissions")
+
+
+def test_delete_job_permissions_keeps_only_the_owner(databricks_accounts_api):
+    databricks_accounts_api.put(
+        JOB_PERMISSIONS_URL,
+        match=[
+            matchers.json_params_matcher(
+                {
+                    "access_control_list": [
+                        {"service_principal_name": "deploy-service-principal", "permission_level": "IS_OWNER"}
+                    ]
+                }
+            )
+        ],
+        json={},
     )
 
-    response = create_or_update_job_permissions(job_permissions)
+    response = delete_job_permissions(job_permissions_properties(), physical_resource_id="123456789/permissions")
 
-    assert response.physical_resource_id == "ae5850e0-8046-44e6-aa1e-6ec3e84f2f8f/permissions"
-
-    body_called = patched_get_put_request.call_args.kwargs["body"]
-    assert len(body_called["access_control_list"]) == 2
-    assert body_called["access_control_list"][0]["permission_level"] == "CAN_MANAGE"
-    assert body_called["access_control_list"][0]["user_name"] == "test"
-    assert body_called["access_control_list"][1]["permission_level"] == "IS_OWNER"
-    assert body_called["access_control_list"][1]["user_name"] == "owner"
-
-    assert (
-        patched_get_put_request.call_args.args[0]
-        == "https://dbc-test.cloud.databricks.com/api/2.0/permissions/jobs/ae5850e0-8046-44e6-aa1e-6ec3e84f2f8f"
-    )
-
-
-@patch("databricks_cdk.resources.permissions.job_permissions.put_request")
-def test_delete_job_permissions(patched_get_put_request):
-    job_permissions = JobPermissionsProperties(
-        workspace_url="https://dbc-test.cloud.databricks.com",
-        job_id="ae5850e0-8046-44e6-aa1e-6ec3e84f2f8f",
-        access_control_list=[UserPermission(permission_level="CAN_MANAGE", user_name="test")],
-        owner=User(user_name="owner"),
-    )
-    response = delete_job_permissions(job_permissions, "ae5850e0-8046-44e6-aa1e-6ec3e84f2f8f")
-    assert response == CnfResponse(physical_resource_id="ae5850e0-8046-44e6-aa1e-6ec3e84f2f8f")
-
-    body_called = patched_get_put_request.call_args.kwargs["body"]
-    assert len(body_called["access_control_list"]) == 1
-    assert body_called["access_control_list"][0]["permission_level"] == "IS_OWNER"
-    assert body_called["access_control_list"][0]["user_name"] == "owner"
+    assert response == CnfResponse(physical_resource_id="123456789/permissions")

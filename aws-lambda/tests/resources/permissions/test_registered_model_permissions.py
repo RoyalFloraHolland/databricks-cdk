@@ -1,91 +1,65 @@
-from unittest.mock import patch
+import pytest
+from responses import matchers
 
 from databricks_cdk.resources.permissions.registered_model_permissions import (
-    GroupPermission,
-    RegisteredModelPermission,
-    RegisteredModelPermissionPermissionProperties,
-    ServicePrincipalPermission,
-    UserPermission,
     create_or_update_registered_model_permissions,
     delete_registered_model_permissions,
-    get_registered_model_permissions_url,
 )
 from databricks_cdk.utils import CnfResponse
+from tests.conftest import WORKSPACE_URL
+from tests.factories import registered_model_permissions_properties
+
+REGISTERED_MODEL_PERMISSIONS_URL = (
+    f"{WORKSPACE_URL}/api/2.0/permissions/registered-models/0f3c9a2b7d1e4f5a8b6c3d2e1f0a9b8c"
+)
 
 
-def test_get_experiment_permissions_url():
-    assert (
-        get_registered_model_permissions_url(
-            workspace_url="https://test.cloud.databricks.com", registered_model_id="1234"
-        )
-        == "https://test.cloud.databricks.com/api/2.0/permissions/registered-models/1234"
-    )
-
-
-@patch("databricks_cdk.resources.permissions.registered_model_permissions.put_request")
-def test_create_or_update_experiment_permissions(patched_put_request):
-    props = RegisteredModelPermissionPermissionProperties(
-        registered_model_id="1234",
-        workspace_url="https://test.cloud.databricks.com",
-        access_control_list=[
-            UserPermission(user_name="test@test.com", permission_level=RegisteredModelPermission.CAN_EDIT),
-            ServicePrincipalPermission(
-                service_principal_name="test_principal", permission_level=RegisteredModelPermission.CAN_MANAGE
-            ),
-            GroupPermission(group_name="test_group_1", permission_level=RegisteredModelPermission.CAN_READ),
-            GroupPermission(
-                group_name="test_group_2", permission_level=RegisteredModelPermission.CAN_MANAGE_PRODUCTION_VERSIONS
-            ),
-            GroupPermission(
-                group_name="test_group_3", permission_level=RegisteredModelPermission.CAN_MANAGE_STAGING_VERSIONS
-            ),
-        ],
-    )
-
-    response = create_or_update_registered_model_permissions(props)
-
-    assert isinstance(response, CnfResponse)
-    assert response.physical_resource_id == "1234/permissions"
-
-    assert patched_put_request.call_args.args == (
-        "https://test.cloud.databricks.com/api/2.0/permissions/registered-models/1234",
-        {
-            "access_control_list": [
-                {"user_name": "test@test.com", "permission_level": RegisteredModelPermission.CAN_EDIT},
-                {"service_principal_name": "test_principal", "permission_level": RegisteredModelPermission.CAN_MANAGE},
-                {"group_name": "test_group_1", "permission_level": RegisteredModelPermission.CAN_READ},
+def test_create_registered_model_permissions(databricks_accounts_api):
+    databricks_accounts_api.put(
+        REGISTERED_MODEL_PERMISSIONS_URL,
+        match=[
+            matchers.json_params_matcher(
                 {
-                    "group_name": "test_group_2",
-                    "permission_level": RegisteredModelPermission.CAN_MANAGE_PRODUCTION_VERSIONS,
-                },
-                {
-                    "group_name": "test_group_3",
-                    "permission_level": RegisteredModelPermission.CAN_MANAGE_STAGING_VERSIONS,
-                },
-            ]
-        },
-    )
-
-
-@patch("databricks_cdk.resources.permissions.registered_model_permissions.put_request")
-def test_delete_experiment_permissions(patched_put_request):
-    props = RegisteredModelPermissionPermissionProperties(
-        registered_model_id="1234",
-        workspace_url="https://test.cloud.databricks.com",
-        access_control_list=[
-            UserPermission(user_name="test@test.com", permission_level=RegisteredModelPermission.CAN_EDIT),
-            ServicePrincipalPermission(
-                service_principal_name="test_principal", permission_level=RegisteredModelPermission.CAN_MANAGE
-            ),
-            GroupPermission(group_name="test_group", permission_level=RegisteredModelPermission.CAN_READ),
+                    "access_control_list": [
+                        {"user_name": "someone@example.com", "permission_level": "CAN_EDIT"},
+                        {"service_principal_name": "deploy-service-principal", "permission_level": "CAN_MANAGE"},
+                        {"group_name": "data-scientists", "permission_level": "CAN_MANAGE_STAGING_VERSIONS"},
+                    ]
+                }
+            )
         ],
+        json={},
     )
 
-    response = delete_registered_model_permissions(props, "1234")
+    response = create_or_update_registered_model_permissions(registered_model_permissions_properties())
 
-    assert isinstance(response, CnfResponse)
-    assert response.physical_resource_id == "1234/permissions"
-    assert patched_put_request.call_args.args == (
-        "https://test.cloud.databricks.com/api/2.0/permissions/registered-models/1234",
-        {"access_control_list": []},
+    assert response == CnfResponse(physical_resource_id="0f3c9a2b7d1e4f5a8b6c3d2e1f0a9b8c/permissions")
+
+
+def test_delete_registered_model_permissions_removes_all_permissions(databricks_accounts_api):
+    databricks_accounts_api.put(
+        REGISTERED_MODEL_PERMISSIONS_URL,
+        match=[matchers.json_params_matcher({"access_control_list": []})],
+        json={},
     )
+
+    # the PUT registered above is the check: the test fails if it is not called with an empty list
+    delete_registered_model_permissions(
+        registered_model_permissions_properties(), physical_resource_id="0f3c9a2b7d1e4f5a8b6c3d2e1f0a9b8c/permissions"
+    )
+
+
+@pytest.mark.xfail(
+    reason="delete_registered_model_permissions appends '/permissions' to the physical resource id, "
+    "which already ends with it because create returns '<registered_model_id>/permissions'",
+    raises=AssertionError,
+    strict=True,
+)
+def test_delete_registered_model_permissions_keeps_physical_resource_id(databricks_accounts_api):
+    databricks_accounts_api.put(REGISTERED_MODEL_PERMISSIONS_URL, json={})
+
+    response = delete_registered_model_permissions(
+        registered_model_permissions_properties(), physical_resource_id="0f3c9a2b7d1e4f5a8b6c3d2e1f0a9b8c/permissions"
+    )
+
+    assert response == CnfResponse(physical_resource_id="0f3c9a2b7d1e4f5a8b6c3d2e1f0a9b8c/permissions")

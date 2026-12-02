@@ -1,36 +1,35 @@
-from unittest.mock import patch
+from responses import matchers
 
 from databricks_cdk.resources.permissions.cluster_policy_permissions import (
-    ClusterPolicyPermissionsProperties,
     create_or_update_cluster_policy_permissions,
+    delete_cluster_policy_permissions,
 )
-from databricks_cdk.resources.permissions.models import GroupPermission, User, UserPermission
+from databricks_cdk.utils import CnfResponse
+from tests.conftest import WORKSPACE_URL
+from tests.factories import cluster_policy_permissions_properties
 
 
-@patch("databricks_cdk.resources.permissions.cluster_policy_permissions.put_request")
-def test_create_cluster_policy_permissions(patched_get_put_request):
-    cluster_policy_permissions = ClusterPolicyPermissionsProperties(
-        workspace_url="https://dbc-test.cloud.databricks.com",
-        cluster_policy_id="ae5850e0-8046-44e6-aa1e-6ec3e84f2f8f",
-        access_control_list=[
-            UserPermission(permission_level="CAN_MANAGE", user_name="test_user"),
-            GroupPermission(permission_level="CAN_MANAGE", group_name="test_group"),
+def test_create_cluster_policy_permissions(databricks_accounts_api):
+    databricks_accounts_api.put(
+        f"{WORKSPACE_URL}/api/2.0/permissions/cluster-policies/D0F3B2A4C6E81234",
+        match=[
+            matchers.json_params_matcher(
+                {
+                    "access_control_list": [
+                        {"user_name": "someone@example.com", "permission_level": "CAN_USE"},
+                        {"group_name": "data-engineers", "permission_level": "CAN_USE"},
+                    ]
+                }
+            )
         ],
-        owner=User(user_name="owner"),
+        json={},
     )
 
-    response = create_or_update_cluster_policy_permissions(cluster_policy_permissions)
+    response = create_or_update_cluster_policy_permissions(cluster_policy_permissions_properties())
 
-    assert response.physical_resource_id == "ae5850e0-8046-44e6-aa1e-6ec3e84f2f8f"
+    assert response == CnfResponse(physical_resource_id="D0F3B2A4C6E81234")
 
-    body_called = patched_get_put_request.call_args.kwargs["body"]
-    assert len(body_called["access_control_list"]) == 2
-    assert body_called["access_control_list"][0]["permission_level"] == "CAN_MANAGE"
-    assert body_called["access_control_list"][0]["user_name"] == "test_user"
-    assert body_called["access_control_list"][1]["permission_level"] == "CAN_MANAGE"
-    assert body_called["access_control_list"][1]["group_name"] == "test_group"
 
-    assert (
-        patched_get_put_request.call_args.args[0]
-        == "https://dbc-test.cloud.databricks.com/api/2.0/permissions/cluster-policies/ae5850e0-8046-44e6-aa1e-6ec3e84f2f8f"
-    )
+def test_delete_cluster_policy_permissions_leaves_permissions_untouched(databricks_api):
+    response = delete_cluster_policy_permissions(physical_resource_id="D0F3B2A4C6E81234")
+    assert response == CnfResponse(physical_resource_id="D0F3B2A4C6E81234")

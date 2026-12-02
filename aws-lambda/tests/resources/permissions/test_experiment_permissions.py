@@ -1,75 +1,61 @@
-from unittest.mock import patch
+import pytest
+from responses import matchers
 
 from databricks_cdk.resources.permissions.experiment_permissions import (
-    ExperimentPermission,
-    ExperimentPermissionProperties,
-    GroupPermission,
-    ServicePrincipalPermission,
-    UserPermission,
     create_or_update_experiment_permissions,
     delete_experiment_permissions,
-    get_experiment_permissions_url,
 )
 from databricks_cdk.utils import CnfResponse
+from tests.conftest import WORKSPACE_URL
+from tests.factories import experiment_permissions_properties
+
+EXPERIMENT_PERMISSIONS_URL = f"{WORKSPACE_URL}/api/2.0/permissions/experiments/1234567890"
 
 
-def test_get_experiment_permissions_url():
-    assert (
-        get_experiment_permissions_url(workspace_url="https://test.cloud.databricks.com", experiment_id="1234")
-        == "https://test.cloud.databricks.com/api/2.0/permissions/experiments/1234"
-    )
-
-
-@patch("databricks_cdk.resources.permissions.experiment_permissions.put_request")
-def test_create_or_update_experiment_permissions(patched_put_request):
-    props = ExperimentPermissionProperties(
-        experiment_id="1234",
-        workspace_url="https://test.cloud.databricks.com",
-        access_control_list=[
-            UserPermission(user_name="test@test.com", permission_level=ExperimentPermission.CAN_EDIT),
-            ServicePrincipalPermission(
-                service_principal_name="test_principal", permission_level=ExperimentPermission.CAN_MANAGE
-            ),
-            GroupPermission(group_name="test_group", permission_level=ExperimentPermission.CAN_READ),
+def test_create_experiment_permissions(databricks_accounts_api):
+    databricks_accounts_api.put(
+        EXPERIMENT_PERMISSIONS_URL,
+        match=[
+            matchers.json_params_matcher(
+                {
+                    "access_control_list": [
+                        {"user_name": "someone@example.com", "permission_level": "CAN_EDIT"},
+                        {"service_principal_name": "deploy-service-principal", "permission_level": "CAN_MANAGE"},
+                        {"group_name": "data-scientists", "permission_level": "CAN_READ"},
+                    ]
+                }
+            )
         ],
+        json={},
     )
 
-    response = create_or_update_experiment_permissions(props)
+    response = create_or_update_experiment_permissions(experiment_permissions_properties())
 
-    assert isinstance(response, CnfResponse)
-    assert response.physical_resource_id == "1234/permissions"
+    assert response == CnfResponse(physical_resource_id="1234567890/permissions")
 
-    assert patched_put_request.call_args.args == (
-        "https://test.cloud.databricks.com/api/2.0/permissions/experiments/1234",
-        {
-            "access_control_list": [
-                {"user_name": "test@test.com", "permission_level": ExperimentPermission.CAN_EDIT},
-                {"service_principal_name": "test_principal", "permission_level": ExperimentPermission.CAN_MANAGE},
-                {"group_name": "test_group", "permission_level": ExperimentPermission.CAN_READ},
-            ]
-        },
+
+def test_delete_experiment_permissions_removes_all_permissions(databricks_accounts_api):
+    databricks_accounts_api.put(
+        EXPERIMENT_PERMISSIONS_URL,
+        match=[matchers.json_params_matcher({"access_control_list": []})],
+        json={},
     )
 
+    # the PUT registered above is the check: the test fails if it is not called with an empty list
+    delete_experiment_permissions(experiment_permissions_properties(), physical_resource_id="1234567890/permissions")
 
-@patch("databricks_cdk.resources.permissions.experiment_permissions.put_request")
-def test_delete_experiment_permissions(patched_put_request):
-    props = ExperimentPermissionProperties(
-        experiment_id="1234",
-        workspace_url="https://test.cloud.databricks.com",
-        access_control_list=[
-            UserPermission(user_name="test@test.com", permission_level=ExperimentPermission.CAN_EDIT),
-            ServicePrincipalPermission(
-                service_principal_name="test_principal", permission_level=ExperimentPermission.CAN_MANAGE
-            ),
-            GroupPermission(group_name="test_group", permission_level=ExperimentPermission.CAN_READ),
-        ],
+
+@pytest.mark.xfail(
+    reason="delete_experiment_permissions appends '/permissions' to the physical resource id, "
+    "which already ends with it because create returns '<experiment_id>/permissions'",
+    raises=AssertionError,
+    strict=True,
+)
+def test_delete_experiment_permissions_keeps_physical_resource_id(databricks_accounts_api):
+    databricks_accounts_api.put(EXPERIMENT_PERMISSIONS_URL, json={})
+
+    response = delete_experiment_permissions(
+        experiment_permissions_properties(), physical_resource_id="1234567890/permissions"
     )
 
-    response = delete_experiment_permissions(props, 1234)
-
-    assert isinstance(response, CnfResponse)
-    assert response.physical_resource_id == "1234/permissions"
-    assert patched_put_request.call_args.args == (
-        "https://test.cloud.databricks.com/api/2.0/permissions/experiments/1234",
-        {"access_control_list": []},
-    )
+    assert response == CnfResponse(physical_resource_id="1234567890/permissions")
