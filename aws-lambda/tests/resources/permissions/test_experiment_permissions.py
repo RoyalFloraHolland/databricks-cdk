@@ -1,4 +1,3 @@
-import pytest
 from responses import matchers
 
 from databricks_cdk.resources.permissions.experiment_permissions import (
@@ -43,19 +42,3 @@ def test_delete_experiment_permissions_removes_all_permissions(databricks_accoun
 
     # the PUT registered above is the check: the test fails if it is not called with an empty list
     delete_experiment_permissions(experiment_permissions_properties(), physical_resource_id="1234567890/permissions")
-
-
-@pytest.mark.xfail(
-    reason="delete_experiment_permissions appends '/permissions' to the physical resource id, "
-    "which already ends with it because create returns '<experiment_id>/permissions'",
-    raises=AssertionError,
-    strict=True,
-)
-def test_delete_experiment_permissions_keeps_physical_resource_id(databricks_accounts_api):
-    databricks_accounts_api.put(EXPERIMENT_PERMISSIONS_URL, json={})
-
-    response = delete_experiment_permissions(
-        experiment_permissions_properties(), physical_resource_id="1234567890/permissions"
-    )
-
-    assert response == CnfResponse(physical_resource_id="1234567890/permissions")

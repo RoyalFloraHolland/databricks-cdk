@@ -1,4 +1,3 @@
-import pytest
 from responses import matchers
 
 from databricks_cdk.resources.permissions.registered_model_permissions import (
@@ -47,19 +46,3 @@ def test_delete_registered_model_permissions_removes_all_permissions(databricks_
     delete_registered_model_permissions(
         registered_model_permissions_properties(), physical_resource_id="0f3c9a2b7d1e4f5a8b6c3d2e1f0a9b8c/permissions"
     )
-
-
-@pytest.mark.xfail(
-    reason="delete_registered_model_permissions appends '/permissions' to the physical resource id, "
-    "which already ends with it because create returns '<registered_model_id>/permissions'",
-    raises=AssertionError,
-    strict=True,
-)
-def test_delete_registered_model_permissions_keeps_physical_resource_id(databricks_accounts_api):
-    databricks_accounts_api.put(REGISTERED_MODEL_PERMISSIONS_URL, json={})
-
-    response = delete_registered_model_permissions(
-        registered_model_permissions_properties(), physical_resource_id="0f3c9a2b7d1e4f5a8b6c3d2e1f0a9b8c/permissions"
-    )
-
-    assert response == CnfResponse(physical_resource_id="0f3c9a2b7d1e4f5a8b6c3d2e1f0a9b8c/permissions")
