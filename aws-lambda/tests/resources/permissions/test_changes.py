@@ -1,133 +1,124 @@
 from databricks.sdk.service.catalog import PermissionsChange, Privilege, PrivilegeAssignment
 
-from databricks_cdk.resources.permissions.changes import (
-    get_assignment_dict_from_permissions_list,
-    get_assignment_dict_from_privilege_assignments,
-    get_permission_changes,
-    get_permission_changes_assignments_changed,
-    get_permission_changes_principals,
-)
+from databricks_cdk.resources.permissions.changes import get_permission_changes
 
 
-def test_get_assignment_dict_from_permissions_list():
-    permissions_list = [
-        PrivilegeAssignment(principal="principal1", privileges=["APPLY_TAG", "WRITE_FILES"]),
-        PrivilegeAssignment(principal="principal2", privileges=["READ_FILES"]),
-    ]
+def sorted_changes(changes: list[PermissionsChange]) -> list[PermissionsChange]:
+    """
+    get_permission_changes builds its result from sets, so compare changes and privileges in a fixed order.
+    An empty list and None both mean nothing to add or remove, so compare them as None.
+    """
 
-    result = get_assignment_dict_from_permissions_list(permissions_list)
+    def sort_privileges(privileges: list[Privilege] | None) -> list[Privilege] | None:
+        if privileges is None or len(privileges) == 0:
+            return None
+        return sorted(privileges, key=lambda privilege: privilege.value)
 
-    assert result == {
-        "principal1": [Privilege.APPLY_TAG, Privilege.WRITE_FILES],
-        "principal2": [Privilege.READ_FILES],
-    }
-
-
-def test_get_assignment_dict_from_permissions_list_empty():
-    permissions_list = None
-
-    result = get_assignment_dict_from_permissions_list(permissions_list)
-
-    assert result == {}
-
-
-def test_get_assignment_dict_from_privilege_assignments():
-    privilege_assignments = [
-        PrivilegeAssignment(principal="principal1", privileges=[Privilege.APPLY_TAG, Privilege.WRITE_FILES]),
-        PrivilegeAssignment(principal="principal2", privileges=[Privilege.READ_FILES]),
-    ]
-
-    result = get_assignment_dict_from_privilege_assignments(privilege_assignments)
-
-    assert result == {
-        "principal1": [Privilege.APPLY_TAG, Privilege.WRITE_FILES],
-        "principal2": [Privilege.READ_FILES],
-    }
-
-
-def test_get_assignment_dict_from_privilege_assignments_empty():
-    privilege_assignments = [
-        PrivilegeAssignment(principal="principal1", privileges=None),
-        PrivilegeAssignment(principal=None, privileges=[Privilege.READ_FILES]),
-    ]
-    result = get_assignment_dict_from_privilege_assignments(privilege_assignments)
-
-    assert result == {}
-
-
-def test_get_permission_changes_assignments_changed():
-    assignments_on_databricks_dict = {"principal": [Privilege.APPLY_TAG, Privilege.WRITE_FILES]}
-    assignments_from_properties_dict = {"principal": [Privilege.APPLY_TAG, Privilege.READ_FILES]}
-
-    result = get_permission_changes_assignments_changed(
-        assignments_on_databricks_dict, assignments_from_properties_dict
+    return sorted(
+        (
+            PermissionsChange(principal=c.principal, add=sort_privileges(c.add), remove=sort_privileges(c.remove))
+            for c in changes
+        ),
+        key=lambda c: c.principal or "",
     )
 
-    # READ_FILES should be added WRITE_FILES should be removed
-    assert result == [
-        PermissionsChange(add=[Privilege.READ_FILES], principal="principal", remove=[Privilege.WRITE_FILES])
+
+def test_no_changes_when_grants_match_properties():
+    on_databricks = [
+        PrivilegeAssignment(principal="data-engineers", privileges=[Privilege.READ_VOLUME, Privilege.WRITE_VOLUME]),
+        PrivilegeAssignment(principal="data-analysts", privileges=[Privilege.READ_VOLUME]),
+    ]
+    from_properties = [
+        # the order of the privileges does not matter
+        PrivilegeAssignment(principal="data-engineers", privileges=[Privilege.WRITE_VOLUME, Privilege.READ_VOLUME]),
+        PrivilegeAssignment(principal="data-analysts", privileges=[Privilege.READ_VOLUME]),
+    ]
+
+    assert get_permission_changes(on_databricks, from_properties) == []
+
+
+def test_adds_principal_missing_on_databricks():
+    from_properties = [
+        PrivilegeAssignment(principal="data-engineers", privileges=[Privilege.READ_VOLUME, Privilege.WRITE_VOLUME]),
+    ]
+
+    result = get_permission_changes([], from_properties)
+
+    assert sorted_changes(result) == [
+        PermissionsChange(principal="data-engineers", add=[Privilege.READ_VOLUME, Privilege.WRITE_VOLUME]),
     ]
 
 
-def test_get_permission_changes_assignments_changed_no_changes():
-    assignments_on_databricks_dict = {"principal": [Privilege.APPLY_TAG, Privilege.WRITE_FILES]}
-    assignments_from_properties_dict = {"principal": [Privilege.APPLY_TAG, Privilege.WRITE_FILES]}
+def test_removes_principal_not_in_properties():
+    on_databricks = [
+        PrivilegeAssignment(principal="someone@example.com", privileges=[Privilege.WRITE_VOLUME]),
+    ]
 
-    result = get_permission_changes_assignments_changed(
-        assignments_on_databricks_dict, assignments_from_properties_dict
-    )
+    result = get_permission_changes(on_databricks, [])
 
-    # No changes
-    assert result == []
-
-
-def test_get_permission_changes_new_principals():
-    assignments_on_databricks_dict = {
-        "principal_to_remove": [Privilege.APPLY_TAG],
-        "principal_to_stay": [Privilege.APPLY_TAG],
-    }
-    assignments_from_properties_dict = {
-        "principal_to_add": [Privilege.APPLY_TAG],
-        "principal_to_stay": [Privilege.APPLY_TAG],
-    }
-
-    result = get_permission_changes_principals(assignments_on_databricks_dict, assignments_from_properties_dict)
-
-    # No new principals
-    assert result == [
-        PermissionsChange(add=[Privilege.APPLY_TAG], principal="principal_to_add", remove=None),
-        PermissionsChange(add=None, principal="principal_to_remove", remove=[Privilege.APPLY_TAG]),
+    assert sorted_changes(result) == [
+        PermissionsChange(principal="someone@example.com", remove=[Privilege.WRITE_VOLUME]),
     ]
 
 
-def test_get_permission_changes_no_principals():
-    assignments_on_databricks_dict = {}
-    assignments_from_properties_dict = {}
-
-    result = get_permission_changes_principals(assignments_on_databricks_dict, assignments_from_properties_dict)
-
-    # No new principals
-    assert result == []
-
-
-def test_get_permission_changes():
-    sample_permissions_list = [
-        PrivilegeAssignment(principal="user1", privileges=[Privilege.APPLY_TAG]),
-        PrivilegeAssignment(principal="user2", privileges=[Privilege.CREATE]),
-        PrivilegeAssignment(principal="userToRemove", privileges=[Privilege.CREATE]),
+def test_updates_privileges_of_existing_principals():
+    on_databricks = [
+        PrivilegeAssignment(principal="data-engineers", privileges=[Privilege.READ_VOLUME, Privilege.WRITE_VOLUME]),
+        PrivilegeAssignment(principal="data-analysts", privileges=[Privilege.READ_VOLUME]),
     ]
-    sample_privilege_assignments = [
-        PrivilegeAssignment(principal="user1", privileges=[Privilege.APPLY_TAG]),
-        PrivilegeAssignment(principal="user2", privileges=[Privilege.APPLY_TAG]),
-        PrivilegeAssignment(principal="userToAdd", privileges=[Privilege.CREATE]),
+    from_properties = [
+        PrivilegeAssignment(principal="data-engineers", privileges=[Privilege.READ_VOLUME, Privilege.APPLY_TAG]),
+        PrivilegeAssignment(principal="data-analysts", privileges=[Privilege.READ_VOLUME, Privilege.WRITE_VOLUME]),
     ]
 
-    result = get_permission_changes(
-        assignments_on_databricks=sample_permissions_list, assignments_from_properties=sample_privilege_assignments
-    )
+    result = get_permission_changes(on_databricks, from_properties)
 
-    assert result == [
-        PermissionsChange(add=[Privilege.CREATE], principal="userToAdd", remove=None),
-        PermissionsChange(add=None, principal="userToRemove", remove=[Privilege.CREATE]),
-        PermissionsChange(add=[Privilege.APPLY_TAG], principal="user2", remove=[Privilege.CREATE]),
+    assert sorted_changes(result) == [
+        PermissionsChange(principal="data-analysts", add=[Privilege.WRITE_VOLUME]),
+        PermissionsChange(principal="data-engineers", add=[Privilege.APPLY_TAG], remove=[Privilege.WRITE_VOLUME]),
+    ]
+
+
+def test_privileges_from_databricks_as_strings_are_compared_as_privileges():
+    on_databricks = [
+        PrivilegeAssignment(principal="data-engineers", privileges=["READ_VOLUME"]),  # ty: ignore[invalid-argument-type]
+    ]
+    from_properties = [
+        PrivilegeAssignment(principal="data-engineers", privileges=[Privilege.READ_VOLUME]),
+    ]
+
+    assert get_permission_changes(on_databricks, from_properties) == []
+
+
+def test_ignores_assignments_without_principal_or_privileges():
+    on_databricks = [
+        PrivilegeAssignment(principal=None, privileges=[Privilege.READ_VOLUME]),
+        PrivilegeAssignment(principal="data-engineers", privileges=None),
+    ]
+    from_properties = [
+        PrivilegeAssignment(principal=None, privileges=[Privilege.WRITE_VOLUME]),
+        PrivilegeAssignment(principal="data-analysts", privileges=None),
+    ]
+
+    assert get_permission_changes(on_databricks, from_properties) == []
+
+
+def test_adds_removes_and_updates_principals_together():
+    on_databricks = [
+        PrivilegeAssignment(principal="unchanged", privileges=[Privilege.APPLY_TAG]),
+        PrivilegeAssignment(principal="changed", privileges=[Privilege.CREATE]),
+        PrivilegeAssignment(principal="removed", privileges=[Privilege.CREATE]),
+    ]
+    from_properties = [
+        PrivilegeAssignment(principal="unchanged", privileges=[Privilege.APPLY_TAG]),
+        PrivilegeAssignment(principal="changed", privileges=[Privilege.APPLY_TAG]),
+        PrivilegeAssignment(principal="added", privileges=[Privilege.CREATE]),
+    ]
+
+    result = get_permission_changes(on_databricks, from_properties)
+
+    assert sorted_changes(result) == [
+        PermissionsChange(principal="added", add=[Privilege.CREATE]),
+        PermissionsChange(principal="changed", add=[Privilege.APPLY_TAG], remove=[Privilege.CREATE]),
+        PermissionsChange(principal="removed", remove=[Privilege.CREATE]),
     ]

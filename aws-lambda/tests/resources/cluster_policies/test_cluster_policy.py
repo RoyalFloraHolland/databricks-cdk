@@ -1,91 +1,115 @@
 import json
-from unittest.mock import MagicMock, patch
+
+from responses import matchers
 
 from databricks_cdk.resources.cluster_policies.cluster_policy import (
-    ClusterPolicy,
-    ClusterPolicyProperties,
-    PolicyElement,
     create_or_update_cluster_policy,
     delete_cluster_policy,
+    get_cluster_policy_by_id,
 )
+from databricks_cdk.utils import CnfResponse
+from tests.conftest import WORKSPACE_URL
+from tests.factories import PolicyFactory, cluster_policy_properties
 
-WORKSPACE_URL = "https://dbc-test.cloud.databricks.com"
-CLUSTER_POLICY_URL = f"{WORKSPACE_URL}/api/2.0/policies/clusters"
-
-
-@patch("databricks_cdk.resources.cluster_policies.cluster_policy.get_request")
-@patch("databricks_cdk.resources.cluster_policies.cluster_policy.post_request")
-def test_create_cluster_policy(mock_request: MagicMock, mock_get_request: MagicMock):
-    definition = {
-        "test": PolicyElement.model_validate(
-            {
-                "type": "regex",
-                "value": 10,
-                "pattern": "*",
-                "hidden": "true",
-            }
-        )
-    }
-    cluster_policy = ClusterPolicy(name="Test Policy", definition=definition, description="test create policy")
-    properties = ClusterPolicyProperties(workspace_url=WORKSPACE_URL, cluster_policy=cluster_policy)
-    mock_request.return_value = {"policy_id": "12345"}
-    expected_body = {
-        "definition": """{"test": {"type": "regex", "value": 10, "hidden": true, "pattern": "*"}}""",
-        "description": "test create policy",
-        "name": "Test Policy",
-    }
-    response = create_or_update_cluster_policy(properties=properties, physical_resource_id=None)
-    mock_request.assert_called_once_with(url=f"{CLUSTER_POLICY_URL}/create", body=expected_body)
-    assert response.physical_resource_id == "12345"
+CLUSTER_POLICIES_URL = f"{WORKSPACE_URL}/api/2.0/policies/clusters"
 
 
-@patch("databricks_cdk.resources.cluster_policies.cluster_policy.get_request")
-@patch("databricks_cdk.resources.cluster_policies.cluster_policy.post_request")
-def test_update_cluster_policy(mock_post_request: MagicMock, mock_get_request: MagicMock):
-    definition = {
-        "spark_conf.spark.databricks.cluster.profile": {
-            "type": "forbidden",
-            "hidden": True,
-        }
-    }
-    cluster_policy = ClusterPolicy(name="Update Policy", definition=definition, description="test update policy")
-    properties = ClusterPolicyProperties(workspace_url=WORKSPACE_URL, cluster_policy=cluster_policy)
-    expected_body = {
-        "definition": json.dumps(definition),
-        "description": "test update policy",
-        "name": "Update Policy",
-        "policy_id": "12345",
+def test_get_cluster_policy_by_id(databricks_accounts_api):
+    existing = PolicyFactory.build(policy_id="existing-policy-id")
+    databricks_accounts_api.get(
+        f"{CLUSTER_POLICIES_URL}/get",
+        match=[matchers.json_params_matcher({"policy_id": "existing-policy-id"})],
+        json=existing.as_dict(),
+    )
+
+    policy = get_cluster_policy_by_id("existing-policy-id", WORKSPACE_URL)
+
+    assert policy == existing.as_dict()
+
+
+def test_create_cluster_policy(databricks_accounts_api):
+    create = databricks_accounts_api.post(
+        f"{CLUSTER_POLICIES_URL}/create",
+        match=[
+            matchers.json_params_matcher({"name": "my-policy", "description": "some description"}, strict_match=False)
+        ],
+        json={"policy_id": "new-policy-id"},
+    )
+    # create waits until the policy is readable, here it is found on the first read
+    databricks_accounts_api.get(
+        f"{CLUSTER_POLICIES_URL}/get",
+        match=[matchers.json_params_matcher({"policy_id": "new-policy-id"})],
+        json=PolicyFactory.build(policy_id="new-policy-id").as_dict(),
+    )
+
+    response = create_or_update_cluster_policy(cluster_policy_properties(), physical_resource_id=None)
+
+    assert response == CnfResponse(physical_resource_id="new-policy-id")
+
+    # Databricks expects the definition as a JSON string, without the unset policy element fields
+    definition = json.loads(create.calls[0].request.body)["definition"]
+    assert json.loads(definition) == {
+        "autotermination_minutes": {"type": "range", "defaultValue": 60, "maxValue": 120},
+        "spark_version": {"type": "fixed", "value": "auto:latest-lts", "hidden": True},
     }
 
-    policy_id_return_value = {"policy_id": expected_body["policy_id"]}
 
-    mock_get_request.return_value = policy_id_return_value
-    mock_post_request.return_value = policy_id_return_value
+def test_create_cluster_policy_waits_until_policy_is_readable(databricks_accounts_api, patched_sleep):
+    databricks_accounts_api.post(f"{CLUSTER_POLICIES_URL}/create", json={"policy_id": "new-policy-id"})
+    # the first read happens before Databricks makes the policy visible, the second one finds it
+    databricks_accounts_api.get(
+        f"{CLUSTER_POLICIES_URL}/get",
+        status=404,
+        json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "Policy does not exist"},
+    )
+    databricks_accounts_api.get(
+        f"{CLUSTER_POLICIES_URL}/get", json=PolicyFactory.build(policy_id="new-policy-id").as_dict()
+    )
 
-    response = create_or_update_cluster_policy(properties=properties, physical_resource_id="12345")
+    response = create_or_update_cluster_policy(cluster_policy_properties(), physical_resource_id=None)
 
-    mock_get_request.assert_called_once_with(url=f"{CLUSTER_POLICY_URL}/get", body=policy_id_return_value)
-    mock_post_request.assert_called_once_with(url=f"{CLUSTER_POLICY_URL}/edit", body=expected_body)
-    assert response.physical_resource_id == "12345"
+    assert response == CnfResponse(physical_resource_id="new-policy-id")
+    patched_sleep.assert_called_once()
 
 
-@patch("databricks_cdk.resources.cluster_policies.cluster_policy.get_request")
-@patch("databricks_cdk.resources.cluster_policies.cluster_policy.post_request")
-def test_delete_cluster_policy(mock_delete_request: MagicMock, mock_get_request: MagicMock):
-    definition = {
-        "spark_conf.spark.databricks.cluster.profile": {
-            "type": "forbidden",
-            "hidden": True,
-        }
-    }
-    cluster_policy = ClusterPolicy(name="Updated Policy", definition=definition, description="test update policy")
-    properties = ClusterPolicyProperties(workspace_url=WORKSPACE_URL, cluster_policy=cluster_policy)
-    policy_id = {"policy_id": "12345"}
-    mock_get_request.return_value = policy_id
-    mock_delete_request.return_value = policy_id
+def test_update_cluster_policy(databricks_accounts_api):
+    existing = PolicyFactory.build(policy_id="existing-policy-id", name="my-old-policy")
+    databricks_accounts_api.get(
+        f"{CLUSTER_POLICIES_URL}/get",
+        match=[matchers.json_params_matcher({"policy_id": "existing-policy-id"})],
+        json=existing.as_dict(),
+    )
+    databricks_accounts_api.post(
+        f"{CLUSTER_POLICIES_URL}/edit",
+        match=[
+            matchers.json_params_matcher(
+                {"policy_id": "existing-policy-id", "name": "my-new-policy", "description": "some description"},
+                strict_match=False,
+            )
+        ],
+        json={},
+    )
 
-    response = delete_cluster_policy(properties=properties, physical_resource_id="12345")
+    response = create_or_update_cluster_policy(
+        cluster_policy_properties(name="my-new-policy"), physical_resource_id="existing-policy-id"
+    )
 
-    mock_get_request.assert_called_once_with(url=f"{CLUSTER_POLICY_URL}/get", body=policy_id)
-    mock_delete_request.assert_called_once_with(url=f"{CLUSTER_POLICY_URL}/delete", body=policy_id)
-    assert response.physical_resource_id == "12345"
+    assert response == CnfResponse(physical_resource_id="existing-policy-id")
+
+
+def test_delete_cluster_policy(databricks_accounts_api):
+    existing = PolicyFactory.build(policy_id="existing-policy-id")
+    databricks_accounts_api.get(
+        f"{CLUSTER_POLICIES_URL}/get",
+        match=[matchers.json_params_matcher({"policy_id": "existing-policy-id"})],
+        json=existing.as_dict(),
+    )
+    databricks_accounts_api.post(
+        f"{CLUSTER_POLICIES_URL}/delete",
+        match=[matchers.json_params_matcher({"policy_id": "existing-policy-id"})],
+        json={},
+    )
+
+    response = delete_cluster_policy(cluster_policy_properties(), physical_resource_id="existing-policy-id")
+
+    assert response == CnfResponse(physical_resource_id="existing-policy-id")
