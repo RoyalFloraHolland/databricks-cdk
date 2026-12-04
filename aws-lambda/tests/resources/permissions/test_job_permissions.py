@@ -5,8 +5,7 @@ from databricks_cdk.resources.permissions.job_permissions import (
     delete_job_permissions,
 )
 from databricks_cdk.utils import CnfResponse
-from tests.conftest import WORKSPACE_URL
-from tests.factories import job_permissions_properties
+from tests.helpers import WORKSPACE_URL, job_permissions_properties
 
 JOB_PERMISSIONS_URL = f"{WORKSPACE_URL}/api/2.0/permissions/jobs/123456789"
 

@@ -8,8 +8,8 @@ from databricks_cdk.resources.instance_pools.instance_pools import (
     get_instance_pools_url,
 )
 from databricks_cdk.utils import CnfResponse
-from tests.conftest import WORKSPACE_URL
-from tests.factories import GetInstancePoolFactory, instance_pool_properties
+from tests.factories import GetInstancePoolFactory
+from tests.helpers import WORKSPACE_URL, instance_pool_properties
 
 INSTANCE_POOLS_URL = f"{WORKSPACE_URL}/api/2.0/instance-pools"
 

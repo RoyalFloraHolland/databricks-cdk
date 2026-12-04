@@ -1,8 +1,9 @@
-from unittest.mock import MagicMock, patch
+import json
 
 import pytest
 from pydantic import ValidationError
 from requests.exceptions import HTTPError
+from responses import matchers
 
 from databricks_cdk.resources.jobs.job import (
     AwsAttributes,
@@ -10,6 +11,7 @@ from databricks_cdk.resources.jobs.job import (
     FileArrivalTriggerConfiguration,
     JobCluster,
     JobProperties,
+    JobResponse,
     JobSettings,
     JobTaskSettings,
     NewCluster,
@@ -19,9 +21,11 @@ from databricks_cdk.resources.jobs.job import (
     TaskDependency,
     TriggerSettings,
     create_or_update_job,
-    get_job_by_id,
+    delete_job,
     job_settings_body,
 )
+from databricks_cdk.utils import CnfResponse
+from tests.helpers import WORKSPACE_URL
 
 
 def get_job_settings(trigger=None) -> JobSettings:
@@ -186,44 +190,89 @@ def test_job_properties_rejects_invalid_trigger_from_cloudformation_properties()
         )
 
 
-@patch("databricks_cdk.resources.jobs.job.post_request")
-@patch("databricks_cdk.resources.jobs.job.get_job_by_id")
-def test_create_or_update_job_resets_with_trigger(patched_get_job_by_id, patched_post_request):
-    patched_get_job_by_id.return_value = {"job_id": "123"}
-    trigger = TriggerSettings(file_arrival=FileArrivalTriggerConfiguration(url="/Volumes/catalog/schema/volume/"))
-    properties = JobProperties(workspace_url="https://test.cloud.databricks.com", job=get_job_settings(trigger))
-
-    create_or_update_job(properties, physical_resource_id="123")
-
-    patched_post_request.assert_called_once()
-    url = patched_post_request.call_args.args[0]
-    body = patched_post_request.call_args.kwargs["body"]
-    assert url.endswith("/reset")
-    assert body["job_id"] == "123"
-    assert body["new_settings"]["trigger"] == {"file_arrival": {"url": "/Volumes/catalog/schema/volume/"}}
+JOBS_URL = f"{WORKSPACE_URL}/api/2.1/jobs"
+JOB_DOES_NOT_EXIST = {"error_code": "INVALID_PARAMETER_VALUE", "message": "Job 123456789 does not exist."}
 
 
-@patch("databricks_cdk.resources.jobs.job.get_request")
-def test_get_job_by_id_uses_get_request(patched_get_request):
-    # get_request retries on 429
-    patched_get_request.return_value = {"job_id": 123}
+def job_properties(trigger: TriggerSettings | None = None) -> JobProperties:
+    return JobProperties(workspace_url=WORKSPACE_URL, job=get_job_settings(trigger))
 
-    assert get_job_by_id("123", "https://test.cloud.databricks.com") == {"job_id": 123}
-    patched_get_request.assert_called_once_with(
-        "https://test.cloud.databricks.com/api/2.1/jobs/get", body={"job_id": "123"}
+
+def test_create_job(databricks_accounts_api):
+    databricks_accounts_api.post(
+        f"{JOBS_URL}/create",
+        match=[matchers.json_params_matcher({"name": "job"}, strict_match=False)],
+        json={"job_id": 123456789},
+    )
+    # create waits until the job is readable, here it is found on the first read
+    databricks_accounts_api.get(
+        f"{JOBS_URL}/get",
+        match=[matchers.json_params_matcher({"job_id": 123456789})],
+        json={"job_id": 123456789},
     )
 
+    response = create_or_update_job(job_properties(), physical_resource_id=None)
 
-@patch("databricks_cdk.resources.jobs.job.get_request")
-def test_get_job_by_id_returns_none_when_job_does_not_exist(patched_get_request):
-    patched_get_request.side_effect = HTTPError(response=MagicMock(status_code=400, text="Job 123 does not exist."))
-
-    assert get_job_by_id("123", "https://test.cloud.databricks.com") is None
+    # Databricks returns the job id as a number, the response turns it into a string
+    assert response == JobResponse(job_id="123456789", physical_resource_id="123456789")
 
 
-@patch("databricks_cdk.resources.jobs.job.get_request")
-def test_get_job_by_id_raises_on_other_bad_request(patched_get_request):
-    patched_get_request.side_effect = HTTPError(response=MagicMock(status_code=400, text="Invalid job_id"))
+def test_update_job_resets_its_settings(databricks_accounts_api):
+    databricks_accounts_api.get(
+        f"{JOBS_URL}/get",
+        match=[matchers.json_params_matcher({"job_id": "123456789"})],
+        json={"job_id": 123456789},
+    )
+    reset = databricks_accounts_api.post(
+        f"{JOBS_URL}/reset",
+        match=[matchers.json_params_matcher({"job_id": 123456789}, strict_match=False)],
+        json={},
+    )
+    trigger = TriggerSettings(file_arrival=FileArrivalTriggerConfiguration(url="/Volumes/main/default/landing/"))
+
+    response = create_or_update_job(job_properties(trigger), physical_resource_id="123456789")
+
+    new_settings = json.loads(reset.calls[0].request.body)["new_settings"]
+    assert new_settings["trigger"] == {"file_arrival": {"url": "/Volumes/main/default/landing/"}}
+    assert response == JobResponse(job_id="123456789", physical_resource_id="123456789")
+
+
+def test_update_job_that_no_longer_exists_creates_it(databricks_accounts_api):
+    # the Jobs API answers 400 with "does not exist" for a missing job
+    databricks_accounts_api.get(f"{JOBS_URL}/get", status=400, json=JOB_DOES_NOT_EXIST)
+    databricks_accounts_api.post(f"{JOBS_URL}/create", json={"job_id": 987654321})
+    databricks_accounts_api.get(f"{JOBS_URL}/get", json={"job_id": 987654321})
+
+    response = create_or_update_job(job_properties(), physical_resource_id="123456789")
+
+    assert response.physical_resource_id == "987654321"
+
+
+def test_other_bad_requests_are_raised(databricks_accounts_api):
+    # e.g. CloudFormation rolling back with a placeholder id that is not a job id
+    databricks_accounts_api.get(
+        f"{JOBS_URL}/get", status=400, json={"error_code": "INVALID_PARAMETER_VALUE", "message": "Invalid job_id"}
+    )
 
     with pytest.raises(HTTPError):
-        get_job_by_id("2024/01/01/[$LATEST]0123456789abcdef", "https://test.cloud.databricks.com")
+        create_or_update_job(job_properties(), physical_resource_id="2024/01/01/[$LATEST]0123456789abcdef")
+
+
+def test_delete_job(databricks_accounts_api):
+    databricks_accounts_api.get(f"{JOBS_URL}/get", json={"job_id": 123456789})
+    databricks_accounts_api.post(
+        f"{JOBS_URL}/delete", match=[matchers.json_params_matcher({"job_id": 123456789})], json={}
+    )
+
+    response = delete_job(job_properties(), physical_resource_id="123456789")
+
+    assert response == CnfResponse(physical_resource_id="123456789")
+
+
+def test_delete_job_already_removed(databricks_accounts_api):
+    # no delete is registered, so sending one would fail the test
+    databricks_accounts_api.get(f"{JOBS_URL}/get", status=400, json=JOB_DOES_NOT_EXIST)
+
+    response = delete_job(job_properties(), physical_resource_id="123456789")
+
+    assert response == CnfResponse(physical_resource_id="123456789")

@@ -5,8 +5,7 @@ from databricks_cdk.resources.permissions.experiment_permissions import (
     delete_experiment_permissions,
 )
 from databricks_cdk.utils import CnfResponse
-from tests.conftest import WORKSPACE_URL
-from tests.factories import experiment_permissions_properties
+from tests.helpers import WORKSPACE_URL, experiment_permissions_properties
 
 EXPERIMENT_PERMISSIONS_URL = f"{WORKSPACE_URL}/api/2.0/permissions/experiments/1234567890"
 

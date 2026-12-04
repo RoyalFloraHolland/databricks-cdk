@@ -7,8 +7,7 @@ from databricks_cdk.resources.permissions.volume_permissions import (
     create_or_update_volume_permissions,
 )
 from databricks_cdk.utils import CnfResponse
-from tests.conftest import WORKSPACE_URL
-from tests.factories import volume_permissions_properties
+from tests.helpers import WORKSPACE_URL, volume_permissions_properties
 
 VOLUME_PERMISSIONS_URL = f"{WORKSPACE_URL}/api/2.1/unity-catalog/permissions/VOLUME/main.default.my_volume"
 

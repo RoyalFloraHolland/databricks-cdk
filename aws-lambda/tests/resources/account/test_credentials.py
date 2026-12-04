@@ -1,132 +1,98 @@
-from unittest.mock import patch
-
 import pytest
-from databricks.sdk.service.provisioning import (
-    AwsCredentials,
-    CreateCredentialAwsCredentials,
-    CreateCredentialStsRole,
-    Credential,
-    StsRole,
-)
+from databricks.sdk.service.provisioning import AwsCredentials, Credential, StsRole
+from responses import matchers
 
 from databricks_cdk.resources.account.credentials import (
-    CredentialsProperties,
     CredentialsResponse,
     create_or_update_credentials,
     delete_credentials,
 )
-from databricks_cdk.utils import CnfResponse
+from databricks_cdk.utils import ACCOUNTS_BASE_URL, CnfResponse
+from tests.helpers import ACCOUNT_ID, credentials_properties
+
+CREDENTIALS_URL = f"{ACCOUNTS_BASE_URL}/api/2.0/accounts/{ACCOUNT_ID}/credentials"
+CREDENTIALS_ID = "3a5c7e9b-1d2f-4a6b-8c0d-2e4f6a8b0c1d"
+ROLE_ARN = "arn:aws:iam::123456789012:role/databricks-cross-account"
+CREATION_TIME = 1733300000000
 
 
-@patch("databricks_cdk.resources.account.credentials.get_account_client")
-def test_create_credentials_non_existing(patched_get_account_client, account_client):
-    aws_credentials = AwsCredentials(sts_role=StsRole(role_arn="arn:aws:iam::xxxxxx:role/xxx"))
-    account_client.credentials.create.return_value = Credential(
-        credentials_id="2206cf0e-ddeb-4982-a6d1-28bc887c8479",
-        credentials_name="test",
-        aws_credentials=aws_credentials,
-        creation_time=0,
-        account_id="1234",
+def credentials_on_databricks(role_arn: str = ROLE_ARN) -> Credential:
+    return Credential(
+        credentials_id=CREDENTIALS_ID,
+        credentials_name="my-credentials",
+        aws_credentials=AwsCredentials(sts_role=StsRole(role_arn=role_arn)),
+        creation_time=CREATION_TIME,
+        account_id=ACCOUNT_ID,
     )
 
-    patched_get_account_client.return_value = account_client
 
-    props = CredentialsProperties(
-        credentials_name="test",
-        role_arn="arn:aws:iam::xxxxxx:role/xxx",
+def test_create_credentials(databricks_accounts_api):
+    databricks_accounts_api.get(CREDENTIALS_URL, json=[])
+    databricks_accounts_api.post(
+        CREDENTIALS_URL,
+        match=[
+            matchers.json_params_matcher(
+                {"credentials_name": "my-credentials", "aws_credentials": {"sts_role": {"role_arn": ROLE_ARN}}}
+            )
+        ],
+        json=credentials_on_databricks().as_dict(),
     )
+    # create waits until the credentials are readable, here they are found on the first read
+    databricks_accounts_api.get(f"{CREDENTIALS_URL}/{CREDENTIALS_ID}", json=credentials_on_databricks().as_dict())
 
-    response = create_or_update_credentials(props)
+    response = create_or_update_credentials(credentials_properties())
+
     assert response == CredentialsResponse(
-        physical_resource_id="2206cf0e-ddeb-4982-a6d1-28bc887c8479",
-        credentials_name="test",
-        credentials_id="2206cf0e-ddeb-4982-a6d1-28bc887c8479",
-        role_arn="arn:aws:iam::xxxxxx:role/xxx",
-        external_id=None,
-        creation_time=0,
-    )
-    account_client.credentials.create.assert_called_once_with(
-        credentials_name="test",
-        aws_credentials=CreateCredentialAwsCredentials(
-            sts_role=CreateCredentialStsRole(role_arn="arn:aws:iam::xxxxxx:role/xxx")
-        ),
+        physical_resource_id=CREDENTIALS_ID,
+        credentials_name="my-credentials",
+        credentials_id=CREDENTIALS_ID,
+        role_arn=ROLE_ARN,
+        creation_time=CREATION_TIME,
     )
 
 
-@patch("databricks_cdk.resources.account.credentials.get_account_client")
-def test_create_credentials_exists(patched_get_account_client, account_client):
-    aws_credentials = AwsCredentials(sts_role=StsRole(role_arn="arn:aws:iam::xxxxxx:role/xxx"))
-    current = Credential(
-        credentials_id="2206cf0e-ddeb-4982-a6d1-28bc887c8479",
-        credentials_name="test",
-        aws_credentials=aws_credentials,
-        creation_time=0,
-        account_id="1234",
+def test_create_credentials_waits_until_credentials_are_readable(databricks_accounts_api, patched_sleep):
+    databricks_accounts_api.get(CREDENTIALS_URL, json=[])
+    databricks_accounts_api.post(CREDENTIALS_URL, json=credentials_on_databricks().as_dict())
+    # the first read happens before Databricks makes the credentials visible, the second one finds them
+    databricks_accounts_api.get(
+        f"{CREDENTIALS_URL}/{CREDENTIALS_ID}",
+        status=404,
+        json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "Credentials do not exist"},
     )
+    databricks_accounts_api.get(f"{CREDENTIALS_URL}/{CREDENTIALS_ID}", json=credentials_on_databricks().as_dict())
 
-    account_client.credentials.list.return_value = [current]
-    patched_get_account_client.return_value = account_client
+    create_or_update_credentials(credentials_properties())
 
-    props = CredentialsProperties(
-        credentials_name="test",
-        role_arn="arn:aws:iam::xxxxxx:role/xxx",
-    )
+    patched_sleep.assert_called_once()
 
-    response = create_or_update_credentials(props)
+
+def test_existing_credentials_with_the_same_name_are_returned(databricks_accounts_api):
+    # credentials are looked up by name: no POST is registered, so creating them again would fail the test
+    databricks_accounts_api.get(CREDENTIALS_URL, json=[credentials_on_databricks().as_dict()])
+
+    response = create_or_update_credentials(credentials_properties())
+
     assert response == CredentialsResponse(
-        physical_resource_id="2206cf0e-ddeb-4982-a6d1-28bc887c8479",
-        credentials_name="test",
-        credentials_id="2206cf0e-ddeb-4982-a6d1-28bc887c8479",
-        role_arn="arn:aws:iam::xxxxxx:role/xxx",
-        external_id=None,
-        creation_time=0,
+        physical_resource_id=CREDENTIALS_ID,
+        credentials_name="my-credentials",
+        credentials_id=CREDENTIALS_ID,
+        role_arn=ROLE_ARN,
+        creation_time=CREATION_TIME,
     )
 
-    # make sure create is not called
-    assert account_client.credentials.create.call_count == 0
 
-
-@patch("databricks_cdk.resources.account.credentials.get_account_client")
-def test_create_credentials_different_role_arn(patched_get_account_client, account_client):
-    current = Credential(
-        credentials_id="2206cf0e-ddeb-4982-a6d1-28bc887c8479",
-        credentials_name="test",
-        aws_credentials=AwsCredentials(sts_role=StsRole(role_arn="arn:aws:iam::xxxxxx:role/xxx")),
-        creation_time=0,
-        account_id="1234",
-    )
-
-    account_client.credentials.list.return_value = [current]
-    patched_get_account_client.return_value = account_client
-
-    # existing has different role_arn
-    props = CredentialsProperties(
-        credentials_name="test",
-        role_arn="arn:aws:iam::xxxxxx:role/different",
-    )
+def test_role_arn_of_existing_credentials_cannot_be_changed(databricks_accounts_api):
+    databricks_accounts_api.get(CREDENTIALS_URL, json=[credentials_on_databricks().as_dict()])
 
     with pytest.raises(AttributeError):
-        create_or_update_credentials(props)
-
-    # make sure create is not called
-    assert account_client.credentials.create.call_count == 0
+        create_or_update_credentials(credentials_properties(role_arn="arn:aws:iam::123456789012:role/another-role"))
 
 
-@patch("databricks_cdk.resources.account.credentials.get_account_client")
-def test_delete_credentials(patched_get_account_client, account_client):
-    current = Credential(
-        credentials_id="2206cf0e-ddeb-4982-a6d1-28bc887c8479",
-        credentials_name="test",
-        aws_credentials=AwsCredentials(sts_role=StsRole(role_arn="arn:aws:iam::xxxxxx:role/xxx")),
-        creation_time=0,
-        account_id="1234",
-    )
-    account_client.credentials.get.return_value = current
-    patched_get_account_client.return_value = account_client
+def test_delete_credentials(databricks_accounts_api):
+    databricks_accounts_api.get(f"{CREDENTIALS_URL}/{CREDENTIALS_ID}", json=credentials_on_databricks().as_dict())
+    databricks_accounts_api.delete(f"{CREDENTIALS_URL}/{CREDENTIALS_ID}", json={})
 
-    response = delete_credentials("2206cf0e-ddeb-4982-a6d1-28bc887c8479")
-    assert response == CnfResponse(
-        physical_resource_id="2206cf0e-ddeb-4982-a6d1-28bc887c8479",
-    )
+    response = delete_credentials(CREDENTIALS_ID)
 
-    account_client.credentials.delete.assert_called_once_with(credentials_id="2206cf0e-ddeb-4982-a6d1-28bc887c8479")
+    assert response == CnfResponse(physical_resource_id=CREDENTIALS_ID)

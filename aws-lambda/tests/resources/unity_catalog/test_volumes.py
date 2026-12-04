@@ -8,8 +8,8 @@ from databricks_cdk.resources.unity_catalog.volumes import (
     delete_volume,
 )
 from databricks_cdk.utils import CnfResponse
-from tests.conftest import WORKSPACE_URL
-from tests.factories import VolumeInfoFactory, volume_properties
+from tests.factories import VolumeInfoFactory
+from tests.helpers import WORKSPACE_URL, volume_properties
 
 VOLUMES_URL = f"{WORKSPACE_URL}/api/2.1/unity-catalog/volumes"
 
@@ -31,7 +31,7 @@ def test_create_volume(databricks_workspace_api):
         ],
         json=created.as_dict(),
     )
-    # create_volume waits until the new volume can be read
+    # create waits until the volume is readable, here it is found on the first read
     databricks_workspace_api.get(f"{VOLUMES_URL}/main.default.my_volume", json=created.as_dict())
 
     response = create_or_update_volume(volume_properties(), physical_resource_id=None)

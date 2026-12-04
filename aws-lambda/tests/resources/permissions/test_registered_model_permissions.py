@@ -5,8 +5,7 @@ from databricks_cdk.resources.permissions.registered_model_permissions import (
     delete_registered_model_permissions,
 )
 from databricks_cdk.utils import CnfResponse
-from tests.conftest import WORKSPACE_URL
-from tests.factories import registered_model_permissions_properties
+from tests.helpers import WORKSPACE_URL, registered_model_permissions_properties
 
 REGISTERED_MODEL_PERMISSIONS_URL = (
     f"{WORKSPACE_URL}/api/2.0/permissions/registered-models/0f3c9a2b7d1e4f5a8b6c3d2e1f0a9b8c"

@@ -8,8 +8,8 @@ from databricks_cdk.resources.cluster_policies.cluster_policy import (
     get_cluster_policy_by_id,
 )
 from databricks_cdk.utils import CnfResponse
-from tests.conftest import WORKSPACE_URL
-from tests.factories import PolicyFactory, cluster_policy_properties
+from tests.factories import PolicyFactory
+from tests.helpers import WORKSPACE_URL, cluster_policy_properties
 
 CLUSTER_POLICIES_URL = f"{WORKSPACE_URL}/api/2.0/policies/clusters"
 
