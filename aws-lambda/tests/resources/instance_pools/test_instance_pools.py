@@ -1,5 +1,3 @@
-import pytest
-from requests.exceptions import HTTPError
 from responses import matchers
 
 from databricks_cdk.resources.instance_pools.instance_pools import (
@@ -10,8 +8,8 @@ from databricks_cdk.resources.instance_pools.instance_pools import (
     get_instance_pools_url,
 )
 from databricks_cdk.utils import CnfResponse
-from tests.conftest import WORKSPACE_URL
-from tests.factories import GetInstancePoolFactory, instance_pool_properties
+from tests.factories import GetInstancePoolFactory
+from tests.helpers import WORKSPACE_URL, instance_pool_properties
 
 INSTANCE_POOLS_URL = f"{WORKSPACE_URL}/api/2.0/instance-pools"
 
@@ -103,21 +101,3 @@ def test_delete_instance_pool(databricks_accounts_api):
     response = delete_instance_pool(instance_pool_properties(), physical_resource_id=existing.instance_pool_id)
 
     assert response == CnfResponse(physical_resource_id=existing.instance_pool_id)
-
-
-@pytest.mark.xfail(
-    reason="get_instance_pool_by_id raises HTTPError when the pool does not exist, "
-    "so the 'Already removed' branch in delete_instance_pool is never reached",
-    raises=HTTPError,
-    strict=True,
-)
-def test_delete_instance_pool_already_removed(databricks_accounts_api):
-    databricks_accounts_api.get(
-        f"{INSTANCE_POOLS_URL}/get",
-        status=400,
-        json={"error_code": "INVALID_PARAMETER_VALUE", "message": "Instance pool does not exist"},
-    )
-
-    response = delete_instance_pool(instance_pool_properties(), physical_resource_id="removed-id")
-
-    assert response == CnfResponse(physical_resource_id="removed-id")

@@ -1,148 +1,122 @@
-from unittest.mock import patch
+import json
+from typing import Any
 
-from src.databricks_cdk.resources.tokens.token import (
-    TokenInfo,
-    TokenProperties,
-    _create_token,
-    _delete_token,
-    create_or_update_token,
-    get_existing_tokens,
-    get_token_url,
-)
+import boto3
+from databricks.sdk.service.settings import CreateTokenResponse, PublicTokenInfo
+from responses import matchers
+
+from databricks_cdk.resources.tokens.token import TokenCreateReponse, create_or_update_token, delete_token
+from databricks_cdk.utils import CnfResponse
+from tests.helpers import WORKSPACE_URL, token_properties
+
+TOKEN_URL = f"{WORKSPACE_URL}/api/2.0/token"
+SECRET_NAME = "/databricks/token/deploy-token"
+# Databricks returns token times in epoch milliseconds
+CREATION_TIME = 1733300000000
+EXPIRY_TIME = 1741076000000
 
 
-def test_get_token_url():
-    workspace_url = "https://test.cloud.databricks.com"
+def created_token(comment: str = "deploy token") -> dict[str, Any]:
+    token_info = PublicTokenInfo(
+        token_id="new-token-id", creation_time=CREATION_TIME, expiry_time=EXPIRY_TIME, comment=comment
+    )
+    return CreateTokenResponse(token_info=token_info, token_value="dapi-fake-new-token-value").as_dict()
 
-    assert get_token_url(workspace_url) == "https://test.cloud.databricks.com/api/2.0/token"
 
-
-@patch("src.databricks_cdk.resources.tokens.token._create_token")
-@patch("src.databricks_cdk.resources.tokens.token.get_existing_tokens")
-@patch("src.databricks_cdk.resources.tokens.token.add_token_to_secrets_manager")
-@patch("src.databricks_cdk.resources.tokens.token.token_exists_in_secrets_manager")
-def test_create_token_not_exist(
-    patched_token_exists_in_secrets_manager,
-    patched_add_token_to_secrets_manager,
-    patched_get_existing_tokens,
-    patched__create_token,
-):
-    token_properties = TokenProperties(
-        token_name="test",
-        workspace_url="https://test.cloud.databricks.com",
-        lifetime_seconds=1000,
-        comment="some test token",
+def test_create_token_stores_it_in_secrets_manager(databricks_accounts_api):
+    # a workspace without tokens returns an empty object
+    databricks_accounts_api.get(f"{TOKEN_URL}/list", json={})
+    databricks_accounts_api.post(
+        f"{TOKEN_URL}/create",
+        match=[matchers.json_params_matcher({"comment": "deploy token", "lifetime_seconds": 7776000})],
+        json=created_token(),
     )
 
-    patched__create_token.return_value = {
-        "token_value": "some_value",
-        "token_info": {
-            "token_id": "some_id",
-            "creation_time": 1234,
-            "expiry_time": 1234,
-            "comment": "some test token",
-        },
+    response = create_or_update_token(token_properties(), physical_resource_id=None)
+
+    stored = boto3.client("secretsmanager").get_secret_value(SecretId=SECRET_NAME)
+    assert json.loads(stored["SecretString"]) == {
+        "token_id": "new-token-id",
+        "token_value": "dapi-fake-new-token-value",
     }
-    patched_get_existing_tokens.return_value = []
-
-    patched_add_token_to_secrets_manager.return_value = "arn:aws::fake"
-    patched_token_exists_in_secrets_manager.return_value = False
-
-    response = create_or_update_token(token_properties)
-
-    assert response.physical_resource_id == "some_id"
-
-    assert patched__create_token.call_args.args == (
-        "https://test.cloud.databricks.com/api/2.0/token",
-        "some test token",
-        1000,
+    assert response == TokenCreateReponse(
+        physical_resource_id="new-token-id",
+        token_secrets_arn=stored["ARN"],
+        creation_time=CREATION_TIME,
+        expiry_time=EXPIRY_TIME,
+        comment="deploy token",
     )
 
 
-@patch("src.databricks_cdk.resources.tokens.token._delete_token")
-@patch("src.databricks_cdk.resources.tokens.token._create_token")
-@patch("src.databricks_cdk.resources.tokens.token.get_existing_tokens")
-@patch("src.databricks_cdk.resources.tokens.token.update_token_in_secrets_manager")
-@patch("src.databricks_cdk.resources.tokens.token.token_exists_in_secrets_manager")
-def test_create_token_already_exist(
-    patched_token_exists_in_secrets_manager,
-    patched_update_token_to_secrets_manager,
-    patched_get_existing_tokens,
-    patched__create_token,
-    patched__delete_token,
-):
-    token_properties = TokenProperties(
-        token_name="test",
-        workspace_url="https://test.cloud.databricks.com",
-        lifetime_seconds=1000,
-        comment="some test token",
-    )
-    patched_token_exists_in_secrets_manager.return_value = True
-    patched__create_token.return_value = {
-        "token_value": "some_value",
-        "token_info": {
-            "token_id": "some_other_id",
-            "creation_time": 1234,
-            "expiry_time": 1234,
-            "comment": "some test token",
-        },
-    }
-    patched_get_existing_tokens.return_value = [
-        TokenInfo(token_id="existing", creation_time=1, expiry_time=2, comment="blah")
-    ]
+def test_create_token_overwrites_secret_left_from_a_previous_token(databricks_accounts_api):
+    secrets_manager = boto3.client("secretsmanager")
+    existing_secret = secrets_manager.create_secret(Name=SECRET_NAME, SecretString="{}")
+    databricks_accounts_api.get(f"{TOKEN_URL}/list", json={})
+    databricks_accounts_api.post(f"{TOKEN_URL}/create", json=created_token())
 
-    patched_update_token_to_secrets_manager.return_value = "fake_arn"
+    response = create_or_update_token(token_properties(), physical_resource_id=None)
 
-    response = create_or_update_token(token_properties, physical_resource_id="existing")
-
-    assert response.physical_resource_id == "some_other_id"
-
-    assert patched__create_token.call_args.args == (
-        "https://test.cloud.databricks.com/api/2.0/token",
-        "some test token",
-        1000,
+    stored = secrets_manager.get_secret_value(SecretId=SECRET_NAME)
+    assert json.loads(stored["SecretString"])["token_value"] == "dapi-fake-new-token-value"
+    # the existing secret is updated, not created again
+    assert response == TokenCreateReponse(
+        physical_resource_id="new-token-id",
+        token_secrets_arn=existing_secret["ARN"],
+        creation_time=CREATION_TIME,
+        expiry_time=EXPIRY_TIME,
+        comment="deploy token",
     )
 
 
-@patch("src.databricks_cdk.resources.tokens.token.get_request")
-def test_get_existing_token(patched_get_request):
-    patched_get_request.return_value = {
-        "token_infos": [
-            {
-                "token_id": "test",
-                "creation_time": 1,
-                "expiry_time": 2,
-                "comment": "test_comment",
-            }
-        ]
-    }
-
-    token_list = get_existing_tokens(token_url="https://test.cloud.databricks.com/api/2.0/token")
-
-    assert len(token_list) == 1
-    assert isinstance(token_list[0], TokenInfo)
-    assert token_list[0].comment == "test_comment"
-    assert token_list[0].token_id == "test"
-    assert token_list[0].creation_time == 1
-    assert token_list[0].expiry_time == 2
-
-
-@patch("src.databricks_cdk.resources.tokens.token.post_request")
-def test__create_token(patched_post_request):
-    _create_token(
-        "https://test.cloud.databricks.com/api/2.0/token",
-        comment="test_comment",
-        lifetime_seconds=1,
+def test_update_token_with_a_new_comment_replaces_it(databricks_accounts_api):
+    secrets_manager = boto3.client("secretsmanager")
+    secrets_manager.create_secret(Name=SECRET_NAME, SecretString="{}")
+    # the existing token never expires (expiry_time -1), so only the new comment triggers the replacement
+    existing = PublicTokenInfo(
+        token_id="existing-token-id", creation_time=CREATION_TIME, expiry_time=-1, comment="old comment"
+    )
+    databricks_accounts_api.get(f"{TOKEN_URL}/list", json={"token_infos": [existing.as_dict()]})
+    databricks_accounts_api.post(
+        f"{TOKEN_URL}/create",
+        match=[matchers.json_params_matcher({"comment": "new comment", "lifetime_seconds": 7776000})],
+        json=created_token(comment="new comment"),
+    )
+    databricks_accounts_api.post(
+        f"{TOKEN_URL}/delete",
+        match=[matchers.json_params_matcher({"token_id": "existing-token-id"})],
+        json={},
     )
 
-    assert patched_post_request.call_args.kwargs == {"body": {"comment": "test_comment", "lifetime_seconds": 1}}
+    response = create_or_update_token(token_properties(comment="new comment"), physical_resource_id="existing-token-id")
+
+    stored = secrets_manager.get_secret_value(SecretId=SECRET_NAME)
+    assert json.loads(stored["SecretString"])["token_id"] == "new-token-id"
+    assert response.physical_resource_id == "new-token-id"
 
 
-@patch("src.databricks_cdk.resources.tokens.token.post_request")
-def test__delete_token(patched_post_request):
-    _delete_token("https://test.cloud.databricks.com/api/2.0/token", token_id="test_id")
+def test_delete_token_from_databricks_and_secrets_manager(databricks_accounts_api):
+    secrets_manager = boto3.client("secretsmanager")
+    secrets_manager.create_secret(Name=SECRET_NAME, SecretString="{}")
+    existing = PublicTokenInfo(
+        token_id="existing-token-id", creation_time=CREATION_TIME, expiry_time=EXPIRY_TIME, comment="deploy token"
+    )
+    databricks_accounts_api.get(f"{TOKEN_URL}/list", json={"token_infos": [existing.as_dict()]})
+    databricks_accounts_api.post(
+        f"{TOKEN_URL}/delete",
+        match=[matchers.json_params_matcher({"token_id": "existing-token-id"})],
+        json={},
+    )
 
-    assert patched_post_request.call_args.kwargs == {
-        "url": "https://test.cloud.databricks.com/api/2.0/token/delete",
-        "body": {"token_id": "test_id"},
-    }
+    response = delete_token(token_properties(), physical_resource_id="existing-token-id")
+
+    assert response == CnfResponse(physical_resource_id="existing-token-id")
+    assert secrets_manager.list_secrets()["SecretList"] == []
+
+
+def test_delete_token_already_removed(databricks_accounts_api):
+    # the token is not listed anymore, so no delete request is registered: sending one would fail the test
+    databricks_accounts_api.get(f"{TOKEN_URL}/list", json={})
+
+    response = delete_token(token_properties(), physical_resource_id="existing-token-id")
+
+    assert response == CnfResponse(physical_resource_id="existing-token-id")
