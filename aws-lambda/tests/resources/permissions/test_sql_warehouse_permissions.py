@@ -5,8 +5,7 @@ from databricks_cdk.resources.permissions.sql_warehouse_permissions import (
     delete_warehouse_permissions,
 )
 from databricks_cdk.utils import CnfResponse
-from tests.conftest import WORKSPACE_URL
-from tests.factories import sql_warehouse_permissions_properties
+from tests.helpers import WORKSPACE_URL, sql_warehouse_permissions_properties
 
 
 def test_create_warehouse_permissions(databricks_accounts_api):

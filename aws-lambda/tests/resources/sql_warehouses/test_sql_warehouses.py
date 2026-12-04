@@ -7,8 +7,8 @@ from databricks_cdk.resources.sql_warehouses.sql_warehouses import (
     get_warehouse_by_name,
 )
 from databricks_cdk.utils import CnfResponse
-from tests.conftest import WORKSPACE_URL
-from tests.factories import EndpointInfoFactory, sql_warehouse_properties
+from tests.factories import EndpointInfoFactory
+from tests.helpers import WORKSPACE_URL, sql_warehouse_properties
 
 WAREHOUSES_URL = f"{WORKSPACE_URL}/api/2.0/sql/warehouses/"
 WAREHOUSE_ID = "d1184e5b9f6c2a3e"
@@ -117,7 +117,7 @@ def test_delete_warehouse(databricks_accounts_api):
 
 
 def test_delete_warehouse_already_removed(databricks_accounts_api):
-    # no warehouse with this name is left, so no delete request is registered: making one would fail the test
+    # no warehouse with this name is left, so no delete request is registered: sending one would fail the test
     other = EndpointInfoFactory.build(id="a2c4e6f8b1d3f5a7", name="other-warehouse")
     databricks_accounts_api.get(WAREHOUSES_URL, json={"warehouses": [other.as_dict()]})
 

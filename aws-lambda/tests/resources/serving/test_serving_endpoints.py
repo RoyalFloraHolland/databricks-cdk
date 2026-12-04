@@ -1,366 +1,348 @@
 from typing import Any
-from unittest.mock import MagicMock, call, patch
 
 import pytest
-from databricks.sdk.errors import NotFound, ResourceConflict
 from pydantic import ValidationError
+from responses import matchers
 
 from databricks_cdk.resources.serving.serving_endpoints import (
     EndpointTag,
     PatchTagsRequest,
     ServingEndpointError,
-    ServingEndpointProperties,
     ServingEndpointResponse,
     WorkloadSize,
     WorkloadType,
     create_or_update_serving_endpoint,
     delete_serving_endpoint,
-    resolve_alias,
-    sync_serving_endpoint_tags,
 )
 from databricks_cdk.utils import CnfResponse
+from tests.helpers import WORKSPACE_URL, serving_endpoint_properties
+
+SERVING_ENDPOINTS_URL = f"{WORKSPACE_URL}/api/2.0/serving-endpoints"
+ENDPOINT_URL = f"{SERVING_ENDPOINTS_URL}/my-endpoint"
+ALIAS_URL = f"{WORKSPACE_URL}/api/2.1/unity-catalog/models/main.default.my_model/aliases/champion"
+NOT_FOUND = {"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "Serving endpoint does not exist"}
 
 
-def _properties(**served_entity) -> ServingEndpointProperties:
-    entity = {"entity_name": "catalog.schema.model", "alias": "champion", **served_entity}
-    return ServingEndpointProperties(
-        workspace_url="https://test.cloud.databricks.com", name="endpoint", served_entity=entity
-    )
-
-
-def _existing(entity_version="3", workload_size="Small", config_update="NOT_UPDATING", tags=None) -> dict[str, Any]:
-    return {
-        "name": "endpoint",
-        "state": {"ready": "READY", "config_update": config_update},
-        "config": {
-            "served_entities": [
-                {
-                    "name": "model",
-                    "entity_name": "catalog.schema.model",
-                    "entity_version": entity_version,
-                    "workload_size": workload_size,
-                    "workload_type": "CPU",
-                    "scale_to_zero_enabled": False,
-                }
-            ]
-        },
-        "tags": tags or [],
-    }
-
-
-def _api(
-    workspace_client,
-    existing: dict[str, Any] | None = None,
-    alias_version: str = "7",
-    put_error: Exception | None = None,
-):
-    """Fake REST API: the endpoint GET returns `existing` (or 404), the alias lookup returns `alias_version`."""
-
-    def do(method, path, query=None, body=None):
-        if method == "GET" and path == "/api/2.0/serving-endpoints/endpoint":
-            if existing is None:
-                raise NotFound("missing")
-            return existing
-        if method == "GET" and path == "/api/2.1/unity-catalog/models/catalog.schema.model/aliases/champion":
-            return {"version": alias_version}
-        if method == "PUT" and put_error is not None:
-            raise put_error
-        return {}
-
-    workspace_client.api_client = MagicMock()
-    workspace_client.api_client.do.side_effect = do
-    return workspace_client.api_client.do
-
-
-def _config(version: str, workload_size: str = "Small") -> dict[str, Any]:
+def endpoint_config(
+    version: str, workload_size: str = "Small", entity_name: str = "main.default.my_model"
+) -> dict[str, Any]:
+    """The config Databricks stores and the CDK sends: one served entity getting all the traffic"""
+    name = entity_name.split(".")[-1]
     return {
         "served_entities": [
             {
-                "name": "model",
-                "entity_name": "catalog.schema.model",
+                "name": name,
+                "entity_name": entity_name,
                 "entity_version": version,
                 "workload_size": workload_size,
                 "workload_type": "CPU",
                 "scale_to_zero_enabled": False,
             }
         ],
-        "traffic_config": {"routes": [{"served_model_name": "model", "traffic_percentage": 100}]},
+        "traffic_config": {"routes": [{"served_model_name": name, "traffic_percentage": 100}]},
+    }
+
+
+def endpoint_on_databricks(
+    version: str = "3",
+    workload_size: str = "Small",
+    config_update: str = "NOT_UPDATING",
+    tags: list[dict[str, str]] | None = None,
+    entity_name: str = "main.default.my_model",
+) -> dict[str, Any]:
+    return {
+        "name": "my-endpoint",
+        "state": {"ready": "READY", "config_update": config_update},
+        "config": endpoint_config(version, workload_size, entity_name),
+        "tags": tags or [],
     }
 
 
 def test_requires_exactly_one_of_version_or_alias():
     with pytest.raises(ValidationError):
-        _properties(alias=None)
+        serving_endpoint_properties(alias=None)
     with pytest.raises(ValidationError):
-        _properties(entity_version="1")
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_create_resolves_alias(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    do = _api(workspace_client, existing=None, alias_version="7")
-    properties = _properties()
-    properties.tags = [EndpointTag(key="team", value="ds")]
-
-    response = create_or_update_serving_endpoint(properties, None)
-
-    assert response == ServingEndpointResponse(name="endpoint", entity_version="7", physical_resource_id="endpoint")
-    do.assert_any_call(
-        "POST",
-        "/api/2.0/serving-endpoints",
-        body={"name": "endpoint", "config": _config("7"), "tags": [{"key": "team", "value": "ds"}]},
-    )
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_create_with_pinned_version_skips_alias(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    do = _api(workspace_client, existing=None)
-
-    create_or_update_serving_endpoint(_properties(alias=None, entity_version="2"), None)
-
-    paths = [c.args[1] for c in do.call_args_list]
-    assert "/api/2.1/unity-catalog/models/catalog.schema.model/aliases/champion" not in paths
-    do.assert_any_call("POST", "/api/2.0/serving-endpoints", body={"name": "endpoint", "config": _config("2")})
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_create_existing_endpoint_fails_without_adopt(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    _api(workspace_client, existing=_existing())
-
-    with pytest.raises(ServingEndpointError, match="adopt_existing"):
-        create_or_update_serving_endpoint(_properties(), None)
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_create_adopts_existing_endpoint_and_keeps_its_version(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    do = _api(workspace_client, existing=_existing(entity_version="3"))
-    properties = _properties(workload_size="Medium")
-    properties.adopt_existing = True
-
-    response = create_or_update_serving_endpoint(properties, None)
-
-    assert response.entity_version == "3"
-    do.assert_any_call("PUT", "/api/2.0/serving-endpoints/endpoint/config", body=_config("3", "Medium"))
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_update_without_changes_does_not_restart_endpoint(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    do = _api(workspace_client, existing=_existing(entity_version="3"), alias_version="9")
-
-    response = create_or_update_serving_endpoint(_properties(), "endpoint")
-
-    # The alias points to 9, but the pipeline deployed 3: CDK keeps 3 and sends nothing.
-    assert response.entity_version == "3"
-    assert [c.args[0] for c in do.call_args_list] == ["GET"]
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_update_workload_keeps_served_version(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    do = _api(workspace_client, existing=_existing(entity_version="3"))
-
-    create_or_update_serving_endpoint(_properties(workload_size="Medium"), "endpoint")
-
-    do.assert_any_call("PUT", "/api/2.0/serving-endpoints/endpoint/config", body=_config("3", "Medium"))
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_update_pinned_version(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    do = _api(workspace_client, existing=_existing(entity_version="3"))
-
-    create_or_update_serving_endpoint(_properties(alias=None, entity_version="4"), "endpoint")
-
-    do.assert_any_call("PUT", "/api/2.0/serving-endpoints/endpoint/config", body=_config("4"))
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_update_to_another_model_resolves_alias(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    existing = _existing(entity_version="3")
-    existing["config"]["served_entities"][0]["entity_name"] = "catalog.schema.old_model"
-    do = _api(workspace_client, existing=existing, alias_version="7")
-
-    response = create_or_update_serving_endpoint(_properties(), "endpoint")
-
-    assert response.entity_version == "7"
-    do.assert_any_call("PUT", "/api/2.0/serving-endpoints/endpoint/config", body=_config("7"))
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_update_while_endpoint_is_updating_fails(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    do = _api(workspace_client, existing=_existing(config_update="IN_PROGRESS"))
-
-    with pytest.raises(ServingEndpointError, match="already being updated"):
-        create_or_update_serving_endpoint(_properties(workload_size="Medium"), "endpoint")
-
-    assert "PUT" not in [c.args[0] for c in do.call_args_list]
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_update_conflict_gives_clear_error(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    _api(workspace_client, existing=_existing(), put_error=ResourceConflict("conflict"))
-
-    with pytest.raises(ServingEndpointError, match="already being updated"):
-        create_or_update_serving_endpoint(_properties(workload_size="Medium"), "endpoint")
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_update_missing_endpoint_fails(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    _api(workspace_client, existing=None)
-
-    with pytest.raises(ServingEndpointError, match="not found"):
-        create_or_update_serving_endpoint(_properties(), "endpoint")
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_update_without_tags_leaves_tags_alone(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    do = _api(workspace_client, existing=_existing(tags=[{"key": "team", "value": "ds"}]))
-
-    create_or_update_serving_endpoint(_properties(), "endpoint")
-
-    assert "PATCH" not in [c.args[0] for c in do.call_args_list]
-
-
-def test_patch_tags_between():
-    request = PatchTagsRequest.between(
-        current=[EndpointTag(key="team", value="ds"), EndpointTag(key="old", value="x")],
-        desired=[EndpointTag(key="team", value="ds"), EndpointTag(key="env", value="live")],
-    )
-
-    assert request == PatchTagsRequest(add_tags=[EndpointTag(key="env", value="live")], delete_tags=["old"])
-    assert not request.is_empty
-    assert PatchTagsRequest.between(
-        [EndpointTag(key="team", value="ds")], [EndpointTag(key="team", value="ds")]
-    ).is_empty
-
-
-def test_sync_tags_adds_changed_and_removes_missing(workspace_client):
-    workspace_client.api_client = MagicMock()
-    current = [
-        EndpointTag(key="team", value="ds"),
-        EndpointTag(key="env", value="staging"),
-        EndpointTag(key="old", value="x"),
-    ]
-
-    sync_serving_endpoint_tags(
-        workspace_client,
-        "endpoint",
-        current,
-        [EndpointTag(key="team", value="ds"), EndpointTag(key="env", value="live")],
-    )
-
-    assert workspace_client.api_client.do.call_args_list == [
-        call(
-            "PATCH",
-            "/api/2.0/serving-endpoints/endpoint/tags",
-            body={"add_tags": [{"key": "env", "value": "live"}], "delete_tags": ["old"]},
-        )
-    ]
-
-
-def test_sync_tags_without_changes_sends_nothing(workspace_client):
-    workspace_client.api_client = MagicMock()
-
-    sync_serving_endpoint_tags(
-        workspace_client, "endpoint", [EndpointTag(key="team", value="ds")], [EndpointTag(key="team", value="ds")]
-    )
-
-    workspace_client.api_client.do.assert_not_called()
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_delete(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    workspace_client.api_client = MagicMock()
-
-    response = delete_serving_endpoint(_properties(), "endpoint")
-
-    assert response == CnfResponse(physical_resource_id="endpoint")
-    workspace_client.api_client.do.assert_called_once_with("DELETE", "/api/2.0/serving-endpoints/endpoint")
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_delete_missing_endpoint_does_not_raise(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    workspace_client.api_client = MagicMock()
-    workspace_client.api_client.do.side_effect = NotFound("missing")
-
-    response = delete_serving_endpoint(_properties(), "endpoint")
-
-    assert response == CnfResponse(physical_resource_id="endpoint")
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_delete_skips_placeholder_id_after_failed_create(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    workspace_client.api_client = MagicMock()
-
-    response = delete_serving_endpoint(_properties(), "2026/11/13/[$LATEST]0123456789abcdef")
-
-    assert response == CnfResponse(physical_resource_id="2026/11/13/[$LATEST]0123456789abcdef")
-    workspace_client.api_client.do.assert_not_called()
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_update_matching_pending_config_is_a_no_op(patched_get_workspace_client, workspace_client):
-    # During the first rollout config is still empty and the target is in pending_config. A deploy (or a
-    # CloudFormation rollback) asking for that same target must not fail.
-    patched_get_workspace_client.return_value = workspace_client
-    existing = _existing(entity_version="1", config_update="IN_PROGRESS")
-    existing["pending_config"] = existing.pop("config")
-    existing["config"] = {}
-    do = _api(workspace_client, existing=existing, alias_version="1")
-
-    response = create_or_update_serving_endpoint(_properties(), "endpoint")
-
-    assert response.entity_version == "1"
-    assert [c.args[0] for c in do.call_args_list] == ["GET"]
-
-
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_update_differing_from_pending_config_fails(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    existing = _existing(entity_version="1", config_update="IN_PROGRESS")
-    existing["pending_config"] = existing.pop("config")
-    existing["config"] = {}
-    _api(workspace_client, existing=existing)
-
-    with pytest.raises(ServingEndpointError, match="already being updated"):
-        create_or_update_serving_endpoint(_properties(workload_size="Medium"), "endpoint")
+        serving_endpoint_properties(entity_version="1")
 
 
 def test_workload_fields_are_validated():
-    entity = _properties(workload_size="Medium", workload_type="GPU_SMALL").served_entity
+    entity = serving_endpoint_properties(workload_size="Medium", workload_type="GPU_SMALL").served_entity
     assert entity.workload_size is WorkloadSize.MEDIUM
     assert entity.workload_type is WorkloadType.GPU_SMALL
 
     with pytest.raises(ValidationError):
-        _properties(workload_size="Huge")
+        serving_endpoint_properties(workload_size="Huge")
     with pytest.raises(ValidationError):
-        _properties(workload_type="TPU")
+        serving_endpoint_properties(workload_type="TPU")
 
 
-@patch("databricks_cdk.resources.serving.serving_endpoints.get_workspace_client")
-def test_unknown_config_update_state_is_not_treated_as_in_progress(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    do = _api(workspace_client, existing=_existing(config_update="SOME_NEW_STATE"))
+def test_patch_tags_between():
+    request = PatchTagsRequest.between(
+        current=[EndpointTag(key="team", value="data-science"), EndpointTag(key="old", value="x")],
+        desired=[EndpointTag(key="team", value="data-science"), EndpointTag(key="env", value="live")],
+    )
 
-    create_or_update_serving_endpoint(_properties(workload_size="Medium"), "endpoint")
-
-    do.assert_any_call("PUT", "/api/2.0/serving-endpoints/endpoint/config", body=_config("3", "Medium"))
+    assert request == PatchTagsRequest(add_tags=[EndpointTag(key="env", value="live")], delete_tags=["old"])
 
 
-def test_resolve_alias_accepts_numeric_version(workspace_client):
-    workspace_client.api_client = MagicMock()
-    workspace_client.api_client.do.return_value = {"model_name": "catalog.schema.model", "version": 1}
+def test_create_resolves_the_alias(databricks_workspace_api):
+    databricks_workspace_api.get(ENDPOINT_URL, status=404, json=NOT_FOUND)
+    databricks_workspace_api.get(ALIAS_URL, json={"model_name": "main.default.my_model", "version": "7"})
+    databricks_workspace_api.post(
+        SERVING_ENDPOINTS_URL,
+        match=[
+            matchers.json_params_matcher(
+                {
+                    "name": "my-endpoint",
+                    "config": endpoint_config("7"),
+                    "tags": [{"key": "team", "value": "data-science"}],
+                }
+            )
+        ],
+        json={},
+    )
 
-    assert resolve_alias(workspace_client, "catalog.schema.model", "champion") == "1"
+    response = create_or_update_serving_endpoint(
+        serving_endpoint_properties(tags=[EndpointTag(key="team", value="data-science")]), physical_resource_id=None
+    )
+
+    assert response == ServingEndpointResponse(
+        name="my-endpoint", entity_version="7", physical_resource_id="my-endpoint"
+    )
+
+
+def test_create_accepts_a_numeric_alias_version(databricks_workspace_api):
+    databricks_workspace_api.get(ENDPOINT_URL, status=404, json=NOT_FOUND)
+    # Unity Catalog returns the version behind an alias as a number
+    databricks_workspace_api.get(ALIAS_URL, json={"model_name": "main.default.my_model", "version": 1})
+    databricks_workspace_api.post(SERVING_ENDPOINTS_URL, json={})
+
+    response = create_or_update_serving_endpoint(serving_endpoint_properties(), physical_resource_id=None)
+
+    assert response.entity_version == "1"
+
+
+def test_create_with_pinned_version_skips_the_alias(databricks_workspace_api):
+    # no alias lookup is registered, so sending one would fail the test
+    databricks_workspace_api.get(ENDPOINT_URL, status=404, json=NOT_FOUND)
+    databricks_workspace_api.post(
+        SERVING_ENDPOINTS_URL,
+        match=[matchers.json_params_matcher({"name": "my-endpoint", "config": endpoint_config("2")})],
+        json={},
+    )
+
+    response = create_or_update_serving_endpoint(
+        serving_endpoint_properties(alias=None, entity_version="2"), physical_resource_id=None
+    )
+
+    assert response.entity_version == "2"
+
+
+def test_create_existing_endpoint_fails_without_adopt(databricks_workspace_api):
+    databricks_workspace_api.get(ENDPOINT_URL, json=endpoint_on_databricks())
+
+    with pytest.raises(ServingEndpointError, match="adopt_existing"):
+        create_or_update_serving_endpoint(serving_endpoint_properties(), physical_resource_id=None)
+
+
+def test_create_adopts_existing_endpoint_and_keeps_its_version(databricks_workspace_api):
+    databricks_workspace_api.get(ENDPOINT_URL, json=endpoint_on_databricks(version="3"))
+    databricks_workspace_api.put(
+        f"{ENDPOINT_URL}/config",
+        match=[matchers.json_params_matcher(endpoint_config("3", workload_size="Medium"))],
+        json={},
+    )
+
+    response = create_or_update_serving_endpoint(
+        serving_endpoint_properties(adopt_existing=True, workload_size="Medium"), physical_resource_id=None
+    )
+
+    assert response.entity_version == "3"
+
+
+def test_update_without_changes_does_not_restart_the_endpoint(databricks_workspace_api):
+    # the alias points to a newer version, but the pipeline deployed 3: CDK keeps 3 and sends nothing,
+    # so neither the alias lookup nor a config update is registered
+    databricks_workspace_api.get(ENDPOINT_URL, json=endpoint_on_databricks(version="3"))
+
+    response = create_or_update_serving_endpoint(serving_endpoint_properties(), physical_resource_id="my-endpoint")
+
+    assert response.entity_version == "3"
+
+
+def test_update_workload_keeps_the_served_version(databricks_workspace_api):
+    databricks_workspace_api.get(ENDPOINT_URL, json=endpoint_on_databricks(version="3"))
+    databricks_workspace_api.put(
+        f"{ENDPOINT_URL}/config",
+        match=[matchers.json_params_matcher(endpoint_config("3", workload_size="Medium"))],
+        json={},
+    )
+
+    response = create_or_update_serving_endpoint(
+        serving_endpoint_properties(workload_size="Medium"), physical_resource_id="my-endpoint"
+    )
+
+    assert response.entity_version == "3"
+
+
+def test_update_pinned_version(databricks_workspace_api):
+    databricks_workspace_api.get(ENDPOINT_URL, json=endpoint_on_databricks(version="3"))
+    databricks_workspace_api.put(
+        f"{ENDPOINT_URL}/config", match=[matchers.json_params_matcher(endpoint_config("4"))], json={}
+    )
+
+    response = create_or_update_serving_endpoint(
+        serving_endpoint_properties(alias=None, entity_version="4"), physical_resource_id="my-endpoint"
+    )
+
+    assert response.entity_version == "4"
+
+
+def test_update_to_another_model_resolves_the_alias(databricks_workspace_api):
+    databricks_workspace_api.get(
+        ENDPOINT_URL, json=endpoint_on_databricks(version="3", entity_name="main.default.old_model")
+    )
+    databricks_workspace_api.get(ALIAS_URL, json={"model_name": "main.default.my_model", "version": "7"})
+    databricks_workspace_api.put(
+        f"{ENDPOINT_URL}/config", match=[matchers.json_params_matcher(endpoint_config("7"))], json={}
+    )
+
+    response = create_or_update_serving_endpoint(serving_endpoint_properties(), physical_resource_id="my-endpoint")
+
+    assert response.entity_version == "7"
+
+
+def test_update_while_the_endpoint_is_updating_fails(databricks_workspace_api):
+    # no config update is registered, so sending one would fail the test
+    databricks_workspace_api.get(ENDPOINT_URL, json=endpoint_on_databricks(config_update="IN_PROGRESS"))
+
+    with pytest.raises(ServingEndpointError, match="already being updated"):
+        create_or_update_serving_endpoint(
+            serving_endpoint_properties(workload_size="Medium"), physical_resource_id="my-endpoint"
+        )
+
+
+def test_update_conflict_gives_a_clear_error(databricks_workspace_api):
+    databricks_workspace_api.get(ENDPOINT_URL, json=endpoint_on_databricks())
+    databricks_workspace_api.put(
+        f"{ENDPOINT_URL}/config",
+        status=409,
+        json={"error_code": "RESOURCE_CONFLICT", "message": "Endpoint is currently being updated"},
+    )
+
+    with pytest.raises(ServingEndpointError, match="already being updated"):
+        create_or_update_serving_endpoint(
+            serving_endpoint_properties(workload_size="Medium"), physical_resource_id="my-endpoint"
+        )
+
+
+def test_update_matching_pending_config_is_a_no_op(databricks_workspace_api):
+    # During the first rollout config is still empty and the target is in pending_config. A deploy (or a
+    # CloudFormation rollback) asking for that same target must not fail.
+    existing = endpoint_on_databricks(version="1", config_update="IN_PROGRESS")
+    existing["pending_config"] = existing.pop("config")
+    existing["config"] = {}
+    databricks_workspace_api.get(ENDPOINT_URL, json=existing)
+
+    response = create_or_update_serving_endpoint(serving_endpoint_properties(), physical_resource_id="my-endpoint")
+
+    assert response.entity_version == "1"
+
+
+def test_update_differing_from_pending_config_fails(databricks_workspace_api):
+    existing = endpoint_on_databricks(version="1", config_update="IN_PROGRESS")
+    existing["pending_config"] = existing.pop("config")
+    existing["config"] = {}
+    databricks_workspace_api.get(ENDPOINT_URL, json=existing)
+
+    with pytest.raises(ServingEndpointError, match="already being updated"):
+        create_or_update_serving_endpoint(
+            serving_endpoint_properties(workload_size="Medium"), physical_resource_id="my-endpoint"
+        )
+
+
+def test_unknown_config_update_state_is_not_treated_as_in_progress(databricks_workspace_api):
+    databricks_workspace_api.get(ENDPOINT_URL, json=endpoint_on_databricks(config_update="SOME_NEW_STATE"))
+    databricks_workspace_api.put(
+        f"{ENDPOINT_URL}/config",
+        match=[matchers.json_params_matcher(endpoint_config("3", workload_size="Medium"))],
+        json={},
+    )
+
+    create_or_update_serving_endpoint(
+        serving_endpoint_properties(workload_size="Medium"), physical_resource_id="my-endpoint"
+    )
+
+
+def test_update_serving_endpoint_not_found(databricks_workspace_api):
+    databricks_workspace_api.get(ENDPOINT_URL, status=404, json=NOT_FOUND)
+
+    with pytest.raises(ServingEndpointError, match="not found"):
+        create_or_update_serving_endpoint(serving_endpoint_properties(), physical_resource_id="my-endpoint")
+
+
+def test_update_adds_changed_tags_and_removes_missing_ones(databricks_workspace_api):
+    current_tags = [
+        {"key": "team", "value": "data-science"},
+        {"key": "env", "value": "staging"},
+        {"key": "old", "value": "x"},
+    ]
+    databricks_workspace_api.get(ENDPOINT_URL, json=endpoint_on_databricks(tags=current_tags))
+    databricks_workspace_api.patch(
+        f"{ENDPOINT_URL}/tags",
+        match=[matchers.json_params_matcher({"add_tags": [{"key": "env", "value": "live"}], "delete_tags": ["old"]})],
+        json={},
+    )
+
+    create_or_update_serving_endpoint(
+        serving_endpoint_properties(
+            tags=[EndpointTag(key="team", value="data-science"), EndpointTag(key="env", value="live")]
+        ),
+        physical_resource_id="my-endpoint",
+    )
+
+
+def test_update_with_unchanged_tags_sends_nothing(databricks_workspace_api):
+    # no tags request is registered, so sending one would fail the test
+    databricks_workspace_api.get(
+        ENDPOINT_URL, json=endpoint_on_databricks(tags=[{"key": "team", "value": "data-science"}])
+    )
+
+    create_or_update_serving_endpoint(
+        serving_endpoint_properties(tags=[EndpointTag(key="team", value="data-science")]),
+        physical_resource_id="my-endpoint",
+    )
+
+
+def test_update_without_tags_leaves_tags_alone(databricks_workspace_api):
+    # tags are None, so no tags request is registered: sending one would fail the test
+    databricks_workspace_api.get(
+        ENDPOINT_URL, json=endpoint_on_databricks(tags=[{"key": "team", "value": "data-science"}])
+    )
+
+    create_or_update_serving_endpoint(serving_endpoint_properties(), physical_resource_id="my-endpoint")
+
+
+def test_delete_serving_endpoint(databricks_workspace_api):
+    databricks_workspace_api.delete(ENDPOINT_URL, json={})
+
+    response = delete_serving_endpoint(serving_endpoint_properties(), physical_resource_id="my-endpoint")
+
+    assert response == CnfResponse(physical_resource_id="my-endpoint")
+
+
+def test_delete_serving_endpoint_already_removed(databricks_workspace_api):
+    databricks_workspace_api.delete(ENDPOINT_URL, status=404, json=NOT_FOUND)
+
+    response = delete_serving_endpoint(serving_endpoint_properties(), physical_resource_id="my-endpoint")
+
+    assert response == CnfResponse(physical_resource_id="my-endpoint")
+
+
+def test_delete_skips_placeholder_id_after_failed_create(databricks_api):
+    # after a failed create, CloudFormation rolls back with a placeholder id, so Databricks is never called
+    response = delete_serving_endpoint(
+        serving_endpoint_properties(), physical_resource_id="2026/12/04/[$LATEST]0123456789abcdef"
+    )
+
+    assert response == CnfResponse(physical_resource_id="2026/12/04/[$LATEST]0123456789abcdef")

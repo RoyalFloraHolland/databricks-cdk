@@ -1,211 +1,107 @@
-from unittest.mock import patch
+import json
 
+import boto3
 import pytest
 from databricks.sdk.errors import NotFound
-from databricks.sdk.service.iam import ServicePrincipal
 from databricks.sdk.service.oauth2 import CreateServicePrincipalSecretResponse, SecretInfo
 
 from databricks_cdk.resources.service_principals.service_principal_secrets import (
     ServicePrincipalSecretsCreationError,
-    ServicePrincipalSecretsProperties,
     ServicePrincipalSecretsResponse,
-    _construct_secret_name,
     create_or_update_service_principal_secrets,
-    create_service_principal_secrets,
     delete_service_principal_secrets,
-    get_existing_service_principal_secrets_response,
-    get_service_principal_secrets,
 )
-from databricks_cdk.utils import CnfResponse
+from databricks_cdk.utils import ACCOUNTS_BASE_URL, CnfResponse
+from tests.factories import service_principal_on_databricks
+from tests.helpers import ACCOUNT_ID, APPLICATION_ID, SERVICE_PRINCIPAL_ID, service_principal_secrets_properties
 
-
-@patch("databricks_cdk.resources.service_principals.service_principal_secrets.get_account_client")
-@patch("databricks_cdk.resources.service_principals.service_principal_secrets.create_service_principal_secrets")
-@patch(
-    "databricks_cdk.resources.service_principals.service_principal_secrets.get_existing_service_principal_secrets_response"
+ACCOUNT_SERVICE_PRINCIPAL_URL = (
+    f"{ACCOUNTS_BASE_URL}/api/2.0/accounts/{ACCOUNT_ID}/scim/v2/ServicePrincipals/{SERVICE_PRINCIPAL_ID}"
 )
-def test_create_or_update_service_principal_secrets_create(
-    patched_get_existing_service_principal_secrets_response,
-    patched_create_service_principal_secrets,
-    patched_get_account_client,
-    account_client,
-):
-    patched_get_account_client.return_value = account_client
-    mock_properties = ServicePrincipalSecretsProperties(service_principal_id=1)
-
-    create_or_update_service_principal_secrets(properties=mock_properties)
-
-    patched_create_service_principal_secrets.assert_called_once_with(
-        mock_properties,
-        account_client,
-    )
-    patched_get_existing_service_principal_secrets_response.assert_not_called()
-
-
-@patch("databricks_cdk.resources.service_principals.service_principal_secrets.get_account_client")
-@patch("databricks_cdk.resources.service_principals.service_principal_secrets.create_service_principal_secrets")
-@patch(
-    "databricks_cdk.resources.service_principals.service_principal_secrets.get_existing_service_principal_secrets_response"
+SECRETS_URL = (
+    f"{ACCOUNTS_BASE_URL}/api/2.0/accounts/{ACCOUNT_ID}/servicePrincipals/{SERVICE_PRINCIPAL_ID}/credentials/secrets"
 )
-def test_create_or_update_service_principal_secrets_update(
-    patched_get_existing_service_principal_secrets_response,
-    patched_create_service_principal_secrets,
-    patched_get_account_client,
-    account_client,
-):
-    patched_get_account_client.return_value = account_client
-    mock_physical_resource_id = "some_id"
-    mock_properties = ServicePrincipalSecretsProperties(service_principal_id=1)
 
-    create_or_update_service_principal_secrets(
-        properties=mock_properties, physical_resource_id=mock_physical_resource_id
+# secrets are stored in Secrets Manager under the display name and id of the service principal
+SECRET_NAME = f"/databricks/service_principal/secrets/deploy-service-principal/{SERVICE_PRINCIPAL_ID}/my-secret-id"
+
+
+def test_create_service_principal_secrets_stores_credentials_in_secrets_manager(databricks_accounts_api):
+    databricks_accounts_api.get(ACCOUNT_SERVICE_PRINCIPAL_URL, json=service_principal_on_databricks().as_dict())
+    databricks_accounts_api.post(
+        SECRETS_URL,
+        json=CreateServicePrincipalSecretResponse(id="my-secret-id", secret="fake-client-secret").as_dict(),
     )
 
-    patched_get_existing_service_principal_secrets_response.assert_called_once_with(
-        mock_properties,
-        mock_physical_resource_id,
-        account_client,
-    )
-    patched_create_service_principal_secrets.assert_not_called()
+    response = create_or_update_service_principal_secrets(service_principal_secrets_properties())
 
-
-def test_get_service_principal_secrets(account_client):
-    service_principal_id = 1
-    service_principal_secrets_id = "some_id"
-    service_principal_info = SecretInfo(id=service_principal_secrets_id)
-    account_client.service_principal_secrets.list.return_value = [service_principal_info]
-
-    response = get_service_principal_secrets(service_principal_id, service_principal_secrets_id, account_client)
-    assert response == service_principal_info
-    account_client.service_principal_secrets.list.assert_called_once_with(service_principal_id=service_principal_id)
-
-
-def test_get_service_principal_secrets_error(account_client):
-    existing_service_principal_secrets = SecretInfo(id="some_different_id")
-    account_client.service_principal_secrets.list.return_value = [existing_service_principal_secrets]
-
-    with pytest.raises(NotFound):
-        get_service_principal_secrets(1, "some_id", account_client)
-
-
-def test_get_service_principal_secrets_error_no_secrets(account_client):
-    account_client.service_principal_secrets.list.return_value = []
-
-    with pytest.raises(NotFound):
-        get_service_principal_secrets(1, "some_id", account_client)
-
-
-@patch("databricks_cdk.resources.service_principals.service_principal_secrets.get_service_principal")
-@patch("databricks_cdk.resources.service_principals.service_principal_secrets.add_to_secrets_manager")
-def test_create_service_principal_secrets(
-    patched_add_to_secrets_manager,
-    patched_get_service_principal,
-    account_client,
-):
-    patched_get_service_principal.return_value = ServicePrincipal(
-        application_id="some_client_id",
-        display_name="mock_name",
-        id=1,
-    )
-    patched_add_to_secrets_manager.return_value = {"ARN": "mock_arn", "Name": "mock_secrets_manager_name"}
-    mock_properties = ServicePrincipalSecretsProperties(service_principal_id=1)
-    account_client.service_principal_secrets.create.return_value = CreateServicePrincipalSecretResponse(
-        id="some_id",
-        secret="some_secret_id",
-    )
-    response = create_service_principal_secrets(mock_properties, account_client)
-
+    secrets_manager = boto3.client("secretsmanager")
+    stored = secrets_manager.get_secret_value(SecretId=SECRET_NAME)
+    assert json.loads(stored["SecretString"]) == {"client_id": APPLICATION_ID, "client_secret": "fake-client-secret"}
     assert response == ServicePrincipalSecretsResponse(
-        physical_resource_id="some_id",
-        secrets_manager_arn="mock_arn",
-        secrets_manager_name="mock_secrets_manager_name",
-    )
-    account_client.service_principal_secrets.create.assert_called_once_with(
-        service_principal_id=1,
-    )
-    patched_add_to_secrets_manager.assert_called_once_with(
-        secret_name="/databricks/service_principal/secrets/mock_name/1/some_id",
-        client_id="some_client_id",
-        client_secret="some_secret_id",
+        physical_resource_id="my-secret-id", secrets_manager_arn=stored["ARN"], secrets_manager_name=SECRET_NAME
     )
 
 
-def test_create_service_principal_secrets_error(account_client):
-    mock_properties = ServicePrincipalSecretsProperties(service_principal_id=1)
-    account_client.service_principal_secrets.create.return_value = CreateServicePrincipalSecretResponse(id=None)
+def test_create_service_principal_secrets_without_id_in_response(databricks_accounts_api):
+    databricks_accounts_api.get(ACCOUNT_SERVICE_PRINCIPAL_URL, json=service_principal_on_databricks().as_dict())
+    databricks_accounts_api.post(SECRETS_URL, json={"secret": "fake-client-secret"})
 
     with pytest.raises(ServicePrincipalSecretsCreationError):
-        create_service_principal_secrets(mock_properties, account_client)
+        create_or_update_service_principal_secrets(service_principal_secrets_properties())
 
 
-@patch("databricks_cdk.resources.service_principals.service_principal_secrets.get_service_principal")
-@patch("databricks_cdk.resources.service_principals.service_principal_secrets.get_service_principal_secrets")
-@patch("databricks_cdk.resources.service_principals.service_principal_secrets.get_from_secrets_manager")
-def test_get_existing_service_principal_response(
-    patched_get_from_secrets_manager,
-    patched_get_service_principal_secrets,
-    patched_get_service_principal,
-    account_client,
-):
-    patched_get_service_principal.return_value = ServicePrincipal(
-        application_id="some_client_id",
-        display_name="mock_name",
-        id=1,
+def test_update_service_principal_secrets_returns_the_existing_secret(databricks_accounts_api):
+    existing_in_secrets_manager = boto3.client("secretsmanager").create_secret(Name=SECRET_NAME, SecretString="{}")
+    databricks_accounts_api.get(ACCOUNT_SERVICE_PRINCIPAL_URL, json=service_principal_on_databricks().as_dict())
+    databricks_accounts_api.get(
+        SECRETS_URL,
+        json={"secrets": [SecretInfo(id="other-secret-id").as_dict(), SecretInfo(id="my-secret-id").as_dict()]},
     )
-    patched_get_service_principal_secrets.return_value = SecretInfo(id="some_id")
-    patched_get_from_secrets_manager.return_value = {"ARN": "mock_arn", "Name": "mock_secrets_manager_name"}
-    mock_properties = ServicePrincipalSecretsProperties(service_principal_id=1)
 
-    response = get_existing_service_principal_secrets_response(mock_properties, "some_id", account_client)
+    # no secret is created: no POST is registered, so sending one would fail the test
+    response = create_or_update_service_principal_secrets(
+        service_principal_secrets_properties(), physical_resource_id="my-secret-id"
+    )
 
     assert response == ServicePrincipalSecretsResponse(
-        physical_resource_id="some_id",
-        secrets_manager_arn="mock_arn",
-        secrets_manager_name="mock_secrets_manager_name",
-    )
-    patched_get_service_principal_secrets.assert_called_once_with(
-        service_principal_id=1,
-        physical_resource_id="some_id",
-        account_client=account_client,
-    )
-    patched_get_from_secrets_manager.assert_called_once_with(
-        "/databricks/service_principal/secrets/mock_name/1/some_id"
+        physical_resource_id="my-secret-id",
+        secrets_manager_arn=existing_in_secrets_manager["ARN"],
+        secrets_manager_name=SECRET_NAME,
     )
 
 
-@patch("databricks_cdk.resources.service_principals.service_principal_secrets.get_account_client")
-@patch("databricks_cdk.resources.service_principals.service_principal_secrets.delete_from_secrets_manager")
-@patch("databricks_cdk.resources.service_principals.service_principal_secrets.get_service_principal")
-def test_delete_service_principal(
-    patched_get_service_principal,
-    patched_delete_from_secrets_manager,
-    patched_get_account_client,
-    account_client,
-):
-    patched_get_service_principal.return_value = ServicePrincipal(
-        application_id="some_id",
-        display_name="mock_name",
-        id=1,
+def test_update_service_principal_secrets_not_found_on_databricks(databricks_accounts_api):
+    databricks_accounts_api.get(ACCOUNT_SERVICE_PRINCIPAL_URL, json=service_principal_on_databricks().as_dict())
+    databricks_accounts_api.get(SECRETS_URL, json={"secrets": [SecretInfo(id="other-secret-id").as_dict()]})
+
+    with pytest.raises(NotFound):
+        create_or_update_service_principal_secrets(
+            service_principal_secrets_properties(), physical_resource_id="my-secret-id"
+        )
+
+
+def test_delete_service_principal_secrets_from_databricks_and_secrets_manager(databricks_accounts_api):
+    secrets_manager = boto3.client("secretsmanager")
+    secrets_manager.create_secret(Name=SECRET_NAME, SecretString="{}")
+    databricks_accounts_api.delete(f"{SECRETS_URL}/my-secret-id", json={})
+    databricks_accounts_api.get(ACCOUNT_SERVICE_PRINCIPAL_URL, json=service_principal_on_databricks().as_dict())
+
+    response = delete_service_principal_secrets(service_principal_secrets_properties(), "my-secret-id")
+
+    assert response == CnfResponse(physical_resource_id="my-secret-id")
+    assert secrets_manager.list_secrets()["SecretList"] == []
+
+
+def test_delete_service_principal_secrets_already_removed(databricks_accounts_api):
+    # neither Databricks nor Secrets Manager have the secret anymore, the delete still succeeds
+    databricks_accounts_api.delete(
+        f"{SECRETS_URL}/my-secret-id",
+        status=404,
+        json={"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "Secret does not exist"},
     )
-    patched_get_account_client.return_value = account_client
-    mock_properties = ServicePrincipalSecretsProperties(service_principal_id=1)
-    response = delete_service_principal_secrets(mock_properties, "some_id")
+    databricks_accounts_api.get(ACCOUNT_SERVICE_PRINCIPAL_URL, json=service_principal_on_databricks().as_dict())
 
-    assert response == CnfResponse(physical_resource_id="some_id")
-    account_client.service_principal_secrets.delete.assert_called_once_with(
-        service_principal_id=1,
-        secret_id="some_id",
-    )
-    patched_delete_from_secrets_manager.assert_called_once_with(
-        "/databricks/service_principal/secrets/mock_name/1/some_id"
-    )
+    response = delete_service_principal_secrets(service_principal_secrets_properties(), "my-secret-id")
 
-
-def test__construct_secret_name():
-    service_principal = ServicePrincipal(application_id="some_id", display_name="mock_name", id=1)
-    secret_id = "some_id"
-    expected_secret_name = "/databricks/service_principal/secrets/mock_name/1/some_id"
-
-    secret_name = _construct_secret_name(service_principal, secret_id)
-
-    assert secret_name == expected_secret_name
+    assert response == CnfResponse(physical_resource_id="my-secret-id")

@@ -1,128 +1,89 @@
-from unittest.mock import patch
-
-import pytest
-from databricks.sdk.service.ml import CreateExperimentResponse, Experiment, ExperimentTag, GetExperimentResponse
+from databricks.sdk.service.ml import Experiment, ExperimentTag, GetExperimentResponse
+from responses import matchers
 
 from databricks_cdk.resources.mlflow.experiment import (
-    CnfResponse,
     ExperimentCreateResponse,
-    ExperimentIdNoneError,
-    ExperimentProperties,
     create_or_update_experiment,
     delete_experiment,
 )
+from databricks_cdk.utils import CnfResponse
+from tests.helpers import WORKSPACE_URL, experiment_properties
+
+EXPERIMENTS_URL = f"{WORKSPACE_URL}/api/2.0/mlflow/experiments"
 
 
-@patch("databricks_cdk.resources.mlflow.experiment.get_workspace_client")
-def test_create_or_update_experiment_new(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    workspace_client.experiments.create_experiment.return_value = CreateExperimentResponse(
-        experiment_id="some_experiment_id"
-    )
-    props = ExperimentProperties(
-        name="name",
-        artifact_location="s3://test",
-        workspace_url="https://test.cloud.databricks.com",
-        description="same description",
-    )
-
-    # completely new experiment
-    response = create_or_update_experiment(props, physical_resource_id=None)
-    assert response == ExperimentCreateResponse(physical_resource_id="some_experiment_id", name="name")
-    workspace_client.experiments.create_experiment.assert_called_once_with(
-        name="name",
-        artifact_location="s3://test",
-        tags=[ExperimentTag(key="mlflow.note.content", value="same description")],
-    )
+def experiment_on_databricks(name: str, description: str) -> GetExperimentResponse:
+    tag = ExperimentTag(key="mlflow.note.content", value=description)
+    return GetExperimentResponse(experiment=Experiment(experiment_id="1234567890", name=name, tags=[tag]))
 
 
-@patch("databricks_cdk.resources.mlflow.experiment.get_workspace_client")
-def test_create_or_update_experiment_existing(patched_get_workspace_client, workspace_client):
-    props = ExperimentProperties(
-        name="name",
-        artifact_location="s3://test",
-        workspace_url="https://test.cloud.databricks.com",
-        description="same description",
-    )
-    patched_get_workspace_client.return_value = workspace_client
-    workspace_client.experiments.get_experiment.return_value = GetExperimentResponse(
-        experiment=Experiment(
-            experiment_id="test_id",
-            name="old_name",
-            artifact_location="s3://test",
-            lifecycle_stage="blah",
-            last_update_time=1234,
-            creation_time=1234,
-            tags=[ExperimentTag(key="mlflow.note.content", value="some old description")],
-        )
+def test_create_experiment_with_description(databricks_workspace_api):
+    databricks_workspace_api.post(
+        f"{EXPERIMENTS_URL}/create",
+        match=[
+            matchers.json_params_matcher(
+                {
+                    "name": "/Shared/my-experiment",
+                    # the description is stored as the mlflow.note.content tag
+                    "tags": [{"key": "mlflow.note.content", "value": "my description"}],
+                }
+            )
+        ],
+        json={"experiment_id": "1234567890"},
     )
 
-    # already existing experiment
-    response = create_or_update_experiment(props, physical_resource_id="test_id")
+    response = create_or_update_experiment(experiment_properties(description="my description"))
 
-    assert response == ExperimentCreateResponse(physical_resource_id="test_id", name="name")
-    workspace_client.experiments.update_experiment.assert_called_once_with(experiment_id="test_id", new_name="name")
+    assert response == ExperimentCreateResponse(name="/Shared/my-experiment", physical_resource_id="1234567890")
 
 
-@patch("databricks_cdk.resources.mlflow.experiment.get_workspace_client")
-def test_create_or_update_experiment_existing_new_description(patched_get_workspace_client, workspace_client):
-    props = ExperimentProperties(
-        name="name",
-        artifact_location="s3://test",
-        workspace_url="https://test.cloud.databricks.com",
-        description="new description",
+def test_update_experiment_renames_it(databricks_workspace_api):
+    databricks_workspace_api.get(
+        f"{EXPERIMENTS_URL}/get",
+        match=[matchers.query_param_matcher({"experiment_id": "1234567890"})],
+        json=experiment_on_databricks(name="/Shared/old-experiment", description="my description").as_dict(),
     )
-    patched_get_workspace_client.return_value = workspace_client
-    workspace_client.experiments.get_experiment.return_value = GetExperimentResponse(
-        experiment=Experiment(
-            experiment_id="test_id",
-            name="name",
-            artifact_location="s3://test",
-            lifecycle_stage="blah",
-            last_update_time=1234,
-            creation_time=1234,
-            tags=[ExperimentTag(key="mlflow.note.content", value="some old description")],
-        )
+    databricks_workspace_api.post(
+        f"{EXPERIMENTS_URL}/update",
+        match=[matchers.json_params_matcher({"experiment_id": "1234567890", "new_name": "/Shared/my-experiment"})],
+        json={},
     )
 
-    # already existing experiment
-    response = create_or_update_experiment(props, physical_resource_id="test_id")
+    response = create_or_update_experiment(experiment_properties(), physical_resource_id="1234567890")
 
-    assert response == ExperimentCreateResponse(physical_resource_id="test_id", name="name")
-    assert workspace_client.experiments.update_experiment.call_count == 0
-    workspace_client.experiments.set_experiment_tag.assert_called_once_with(
-        experiment_id="test_id", key="mlflow.note.content", value="new description"
+    assert response == ExperimentCreateResponse(name="/Shared/my-experiment", physical_resource_id="1234567890")
+
+
+def test_update_experiment_sets_the_new_description(databricks_workspace_api):
+    databricks_workspace_api.get(
+        f"{EXPERIMENTS_URL}/get",
+        json=experiment_on_databricks(name="/Shared/my-experiment", description="old description").as_dict(),
+    )
+    databricks_workspace_api.post(
+        f"{EXPERIMENTS_URL}/set-experiment-tag",
+        match=[
+            matchers.json_params_matcher(
+                {"experiment_id": "1234567890", "key": "mlflow.note.content", "value": "new description"}
+            )
+        ],
+        json={},
     )
 
-
-@patch("databricks_cdk.resources.mlflow.experiment.get_workspace_client")
-def test_create_or_update_experiment_existing_invalid_id(patched_get_workspace_client, workspace_client):
-    props = ExperimentProperties(
-        name="name",
-        artifact_location="s3://test",
-        workspace_url="https://test.cloud.databricks.com",
-        description="same description",
+    # the name did not change, so no update request is registered: sending one would fail the test
+    response = create_or_update_experiment(
+        experiment_properties(description="new description"), physical_resource_id="1234567890"
     )
-    patched_get_workspace_client.return_value = workspace_client
-    workspace_client.experiments.get_experiment.return_value = GetExperimentResponse(experiment=None)
 
-    # already existing experiment
-    with pytest.raises(ExperimentIdNoneError):
-        create_or_update_experiment(props, physical_resource_id="test_id")
+    assert response == ExperimentCreateResponse(name="/Shared/my-experiment", physical_resource_id="1234567890")
 
 
-@patch("databricks_cdk.resources.mlflow.experiment.get_workspace_client")
-def test_delete_experiment(patched_get_workspace_client, workspace_client):
-    patched_get_workspace_client.return_value = workspace_client
-    props = ExperimentProperties(
-        name="name",
-        artifact_location="s3://test",
-        workspace_url="https://test.cloud.databricks.com",
-        description="same description",
+def test_delete_experiment(databricks_workspace_api):
+    databricks_workspace_api.post(
+        f"{EXPERIMENTS_URL}/delete",
+        match=[matchers.json_params_matcher({"experiment_id": "1234567890"})],
+        json={},
     )
-    response = delete_experiment(props, "some_id")
-    assert response == CnfResponse(physical_resource_id="some_id")
-    workspace_client.experiments.delete_experiment.assert_called_once_with(experiment_id="some_id")
 
+    response = delete_experiment(experiment_properties(), physical_resource_id="1234567890")
 
-# TODO: Add test for tag updates
+    assert response == CnfResponse(physical_resource_id="1234567890")

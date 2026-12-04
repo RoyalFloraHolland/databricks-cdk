@@ -5,8 +5,7 @@ from databricks_cdk.resources.permissions.cluster_permissions import (
     delete_cluster_permissions,
 )
 from databricks_cdk.utils import CnfResponse
-from tests.conftest import WORKSPACE_URL
-from tests.factories import cluster_permissions_properties
+from tests.helpers import WORKSPACE_URL, cluster_permissions_properties
 
 
 def test_create_cluster_permissions(databricks_accounts_api):
