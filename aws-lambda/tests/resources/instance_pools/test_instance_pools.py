@@ -1,6 +1,7 @@
 from responses import matchers
 
 from databricks_cdk.resources.instance_pools.instance_pools import (
+    DockerBasicAuth,
     InstancePoolResponse,
     create_or_update_instance_pool,
     delete_instance_pool,
@@ -101,3 +102,13 @@ def test_delete_instance_pool(databricks_accounts_api):
     response = delete_instance_pool(instance_pool_properties(), physical_resource_id=existing.instance_pool_id)
 
     assert response == CnfResponse(physical_resource_id=existing.instance_pool_id)
+
+
+def test_docker_basic_auth_masks_password():
+    dba = DockerBasicAuth(username="test", password="test123")
+
+    # masked in logs
+    assert str(dba) == "username='test' password=SecretStr('**********')"
+
+    # plain when rendered to the http request body
+    assert dba.model_dump() == {"username": "test", "password": "test123"}

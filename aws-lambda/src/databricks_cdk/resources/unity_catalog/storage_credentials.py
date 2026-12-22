@@ -1,7 +1,7 @@
 import json
 import logging
 
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr, field_serializer
 
 from databricks_cdk.utils import (
     CnfResponse,
@@ -32,7 +32,11 @@ class StorageCredentialAws(StorageCredential):
 class AzureServicePrincipal(BaseModel):
     directory_id: str
     application_id: str
-    client_secret: str
+    client_secret: SecretStr
+
+    @field_serializer("client_secret", when_used="always")
+    def dump_secret(self, v):
+        return v.get_secret_value()
 
 
 class StorageCredentialAzure(StorageCredential):
@@ -41,8 +45,12 @@ class StorageCredentialAzure(StorageCredential):
 
 class GcpServiceAccountKey(BaseModel):
     email: str
-    private_key_id: str
-    private_key: str
+    private_key_id: SecretStr
+    private_key: SecretStr
+
+    @field_serializer("private_key_id", "private_key", when_used="always")
+    def dump_secret(self, v):
+        return v.get_secret_value()
 
 
 class StorageCredentialGcp(StorageCredential):

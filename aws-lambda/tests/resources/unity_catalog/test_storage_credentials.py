@@ -3,6 +3,8 @@ from typing import Any
 from responses import matchers
 
 from databricks_cdk.resources.unity_catalog.storage_credentials import (
+    AzureServicePrincipal,
+    GcpServiceAccountKey,
     StorageCredentialsResponse,
     create_or_update_storage_credential,
     delete_storage_credential,
@@ -95,3 +97,26 @@ def test_delete_storage_credential_already_removed(databricks_accounts_api):
     response = delete_storage_credential(storage_credential_properties(), physical_resource_id="my-credential")
 
     assert response == CnfResponse(physical_resource_id="my-credential")
+
+
+def test_azure_basic_auth_masks_password():
+    asp = AzureServicePrincipal(directory_id="test", application_id="test", client_secret="test123")
+
+    # masked in logs
+    assert str(asp) == "directory_id='test' application_id='test' client_secret=SecretStr('**********')"
+
+    # plain when rendered to the http request body
+    assert asp.model_dump_json() == """{"directory_id":"test","application_id":"test","client_secret":"test123"}"""
+
+
+def test_docker_basic_auth_masks_password():
+    gsak = GcpServiceAccountKey(email="test@example.com", private_key_id="123", private_key="0xABCDEF")
+
+    # masked in logs
+    assert (
+        str(gsak)
+        == "email='test@example.com' private_key_id=SecretStr('**********') private_key=SecretStr('**********')"
+    )
+
+    # plain when rendered to the http request body
+    assert gsak.model_dump_json() == """{"email":"test@example.com","private_key_id":"123","private_key":"0xABCDEF"}"""

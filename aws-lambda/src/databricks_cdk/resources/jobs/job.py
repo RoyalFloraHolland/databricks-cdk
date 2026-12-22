@@ -1,7 +1,7 @@
 import json
 import logging
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_serializer, field_validator, model_validator
 from requests.exceptions import HTTPError
 
 from databricks_cdk.utils import CnfResponse, get_request, post_request, wait_until_found
@@ -36,7 +36,11 @@ class AwsAttributes(BaseModel):
 
 class DockerBasicAuth(BaseModel):
     username: str
-    password: str
+    password: SecretStr
+
+    @field_serializer("password", when_used="always")
+    def dump_secret(self, v):
+        return v.get_secret_value()
 
 
 class DockerImage(BaseModel):

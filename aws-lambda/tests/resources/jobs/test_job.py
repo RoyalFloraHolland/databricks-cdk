@@ -8,6 +8,7 @@ from responses import matchers
 from databricks_cdk.resources.jobs.job import (
     AwsAttributes,
     ConditionTask,
+    DockerBasicAuth,
     FileArrivalTriggerConfiguration,
     JobCluster,
     JobProperties,
@@ -276,3 +277,13 @@ def test_delete_job_already_removed(databricks_accounts_api):
     response = delete_job(job_properties(), physical_resource_id="123456789")
 
     assert response == CnfResponse(physical_resource_id="123456789")
+
+
+def test_docker_basic_auth_masks_password():
+    dba = DockerBasicAuth(username="test", password="test123")
+
+    # masked in logs
+    assert str(dba) == "username='test' password=SecretStr('**********')"
+
+    # plain when rendered to the http request body
+    assert dba.model_dump_json() == """{"username":"test","password":"test123"}"""
